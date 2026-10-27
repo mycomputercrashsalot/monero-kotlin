@@ -22,6 +22,7 @@ import monero.wallet.model.MoneroKeyImageImportResult
 import monero.wallet.model.MoneroSyncResult
 import monero.wallet.model.MoneroTxConfig
 import monero.wallet.model.MoneroTxQuery
+import monero.wallet.model.MoneroTxSetsResult
 import monero.wallet.model.MoneroTxWallet
 import monero.wallet.model.MoneroWalletBlocksResult
 import monero.wallet.model.MoneroWalletConfig
