@@ -82,6 +82,14 @@ The node is expected at `http://127.0.0.1:18081`: set the environment variable `
 
 The report is in `build/reports/jacoco/test`: `html/index.html`, and `jacocoTestReport.xml`, which is the one that Codacy reads.
 
+## The local run of the ci
+
+```sh
+bin/run_local_ci.sh
+```
+
+Starts the light rig with its health wait, which a daemon that just opened its chain needs, and runs the unit suite, the light family, and the coverage of the unit suite: the verification that the ci runs, met before a change pushes. The classes that need the wallet rpc servers of the other rig stay out, since those servers fail a run of this rig and not skip it, and their compose owns the port of the node. `KEEP_RIG=1` keeps the rig running after the suites, which a following run reuses.
+
 ## Running the tests without building
 
 `./gradlew unitTests` collects the classes of the tests, their resources and their libraries in `build/unit-tests`, which the CI runs on every platform without building anything. See [Continuous integration](continuous-integration.md).
