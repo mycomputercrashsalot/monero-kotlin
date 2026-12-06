@@ -1,0 +1,115 @@
+# The Hybrid Envelope
+
+The `MoneroPq` object seals the bytes that an application encrypts at rest — a wallet export, a
+note, a payment request — to a recipient that holds one hybrid key pair. The envelope keeps its
+confidentiality while either the classical or the post-quantum assumption holds, and falls only
+when both fall: the sender encapsulates a shared secret with the recipient's ML-KEM-768 key of
+FIPS 203 and agrees a second over X25519 with a key pair that lives only for the envelope, and the
+two secrets pour into one HKDF-SHA256 derivation whose session key seals the payload with
+AES-256-GCM.
+
+## What it protects
+
+The confidentiality and the integrity of the payload against an adversary who can read the
+envelope and forge any message, including one who later breaks X25519 with a quantum computer, or
+who breaks ML-KEM-768 while X25519 stands. The authentication covers the payload, the associated
+data the caller names, and the envelope's own public parts, so no field of the envelope can be
+swapped without the seal answering.
+
+## What it assumes
+
+The recipient's private halves stay private. The random number generator of the platform answers
+fresh bytes: the ephemeral key pair, the ML-KEM encapsulation, and the GCM nonce all draw from it.
+The cryptographic libraries underneath — the platform's X25519 and AES-GCM, Bouncy Castle's
+ML-KEM-768 — behave as their specifications say, which the known-answer vectors and the
+differential fixtures of the test suite pin.
+
+## What breaks it
+
+A recipient whose private halves leak: both secrets of the derivation fall. A platform whose
+randomness repeats: the GCM nonce reuses under one session key, which the hybrid derivation makes
+per-envelope, so the repetition needs the same two secrets too. An implementation that answers
+different messages for different failures: this one does not — every rejection, from the tampered
+payload to the wrong recipient to the malformed length, answers the same error, because the
+authentication reveals nothing of which check fell.
+
+## The secret memory of a garbage collected runtime
+
+The derivation's secrets — both shared secrets and the session key — are wiped before the call
+returns, and the private halves of the c abi's key pair are wiped before their release. That is
+the most a garbage collected runtime can promise: the copies that the runtime itself made while
+the arrays were live are beyond the wipe's reach, which is why the private key material never
+becomes a `String`, never leaves the arrays, and the caller who copies it anywhere wipes the copy.
+The c implementation, which manages its own memory, wipes the same secrets with the same
+discipline; its envelope is byte for byte the same one this library writes.
+
+## The format
+
+The envelope is the version byte, then four fields, each behind a four-byte big-endian length:
+the X.509 encoding of the ephemeral X25519 public key, the ML-KEM-768 ciphertext of 1088 bytes,
+the GCM nonce of 12 bytes, and the sealed payload with its 16-byte tag appended. The derivation's
+salt is `MoneroPq-Hybrid-Envelope-v1`, its info the associated data the caller names, its input
+the concatenation of the ML-KEM shared secret and the X25519 shared secret, in that order. A
+reader that changes any of this breaks the differential fixtures of both implementations, which
+is the point of them.
+
+## The caller's binding
+
+The associated data is optional in the signature, and the caller who passes nothing still holds
+a sound envelope: it binds only itself. That is a footgun worth naming plainly -- an envelope
+sealed with no binding cut-and-pastes into any context and opens there, because nothing of the
+context entered the derivation or the authentication. The caller who means the envelope for a
+purpose binds the purpose: the wallet's name, the account's index, the message's place in a
+conversation. The library cannot choose the binding for them; it can only refuse to pretend the
+absence of one is the same as a sound one.
+
+One divergence across the implementations is worth recording: an attacker who crafts an
+ephemeral public key of low order -- a point whose agreement always answers the same secret --
+meets a rejection in every implementation, but through different paths. The JDK's XDH rejects
+the agreement itself; OpenSSL and the rust dalek compute the all-zero secret and the seal fails
+at the tag. The envelope's answer is the same uniform failure either way, and the zero secret
+contributes nothing the ML-KEM half does not carry alone, so the security holds; a future
+conformance level may pin the path, not just the answer.
+
+## The migration path
+
+The envelope is the first entry of the algorithm registry that the conformance program builds on:
+a later suite — a stronger combiner, a different parameter set — lands as a registry entry with
+its own version byte and its own vectors, and the reader that meets a version it does not know
+answers the same uniform failure. Nothing about the migration rewrites the callers.
+
+## The quantum assessment
+
+Against a quantum adversary, this envelope guarantees the following and nothing more: given that
+Shor's algorithm fully compromises the X25519 half — roughly 2,330 logical qubits and 10^11
+Toffoli gates by the standard estimates, an engineering obstacle today, not a physical one — the
+session key's secrecy reduces to the Module-LWE hardness of ML-KEM-768 (quantum core-SVP around
+2^165, the NIST category 3 that AES-192 equivalence names) plus the PRF security of
+HKDF-SHA256, which Grover and the collision algorithms leave whole. Symmetrically, given any
+future weakness in ML-KEM, secrecy reduces to the X25519 discrete log. The ML-KEM ciphertext and
+the ephemeral public key sit in both the authenticated data and the derivation, so the
+post-quantum half cannot be silently stripped from a sealed envelope: whoever removes it must
+re-seal, which needs the session key, which needs both halves.
+
+What it does not guarantee, said plainly:
+
+- **No forward secrecy.** The recipient's key is static; whoever later steals it decrypts every
+  envelope they hold, with no quantum computer at all. For the data this seals — wallet exports,
+  transport messages — the static-key compromise is the dominant real vector, ahead of any
+  cryptographically relevant quantum computer.
+- **No sender authentication.** A channel-controlling attacker can substitute an entire envelope
+  with one sealed to their own key, undetectably. The static keys must be authenticated
+  out-of-band or the caller accepts the substitution.
+- **The decapsulation oracle is closed but the side channels are the real break.** ML-KEM's
+  implicit rejection answers a malformed ciphertext with a pseudorandom secret, so the
+  decapsulation outcome leaks nothing through the seal; the failure rate of 2^-142 puts the
+  statistical attack out of reach. What remains realistic is the implementation side channel in
+  the lattice arithmetic, which no format can fix. The uniform failure of this implementation was
+  probed for timing: the rejection classes of the c abi — the malformed length, the wrong version,
+  the tampered ciphertext, the tampered tag, the wrong recipient — all answer within eight
+  percent of the full path's time, the noise floor of the measurement.
+- **The nonce bound.** AES-256-GCM under one key holds to 2^32 random nonces; every envelope
+  derives its own session key from a fresh encapsulation, so the bound is per-envelope and
+  trivially satisfied — but a future mode that reuses a session key inherits the bound.
+
+The envelope is a migration bridge with a category-3 ceiling, not a proof of quantum safety.

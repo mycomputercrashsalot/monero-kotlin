@@ -33,6 +33,10 @@ dependencies {
     api("com.fasterxml.jackson.core:jackson-databind:2.17.2")
     implementation("net.java.dev.jna:jna:5.15.0")
 
+    // the post-quantum half of the hybrid envelope: ML-KEM-768 of FIPS 203. the classical half is the
+    // X25519 of the jdk itself, which needs no library here
+    implementation("org.bouncycastle:bcprov-jdk18on:1.80")
+
     testImplementation(kotlin("test"))
 
     // runs the tests from the files of unitTests, without Gradle. It is the version of the launcher that kotlin-test brings
@@ -45,6 +49,20 @@ dependencies {
 
 kotlin {
     jvmToolchain(21)
+}
+
+// the differential proof of the two ML-KEM implementations needs the jdk's own one, which java 24
+// brought: the task runs the tagged tests of the same sources on the toolchain of 24, where they
+// live, while the suite of the library keeps the floor of 21 that the library builds for
+val interopTest by tasks.registering(Test::class) {
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    useJUnitPlatform {
+        includeTags("interop")
+    }
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(JavaLanguageVersion.of((findProperty("interopJavaVersion") as String?)?.toInt() ?: 24))
+    })
 }
 
 // publishToMavenLocal puts the library in the local repository of Maven, which a Gradle project reads with mavenLocal().

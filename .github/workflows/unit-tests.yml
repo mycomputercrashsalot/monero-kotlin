@@ -187,3 +187,27 @@ jobs:
           name: coverage-reports
           path: coverage-reports
           if-no-files-found: ignore
+
+  # the differential proof of the two ML-KEM implementations needs the jdk's own one, which java 24
+  # brought: the interopTest task runs the tagged tests on the toolchain of 24 while the suite of
+  # the library keeps the floor of 21 that the library builds for. The setup names both versions,
+  # and the task finds the 24 through the installations property
+  interop:
+    name: Interop tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: |
+            21
+            24
+
+      - name: Run the interop tests on the java 24 toolchain
+        run: |
+          ./gradlew interopTest -Porg.gradle.java.installations.paths="$JAVA_HOME_24_X64" --rerun
