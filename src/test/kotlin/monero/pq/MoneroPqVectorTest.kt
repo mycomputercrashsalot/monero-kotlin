@@ -49,6 +49,31 @@ class MoneroPqVectorTest {
         }
     }
 
+    /**
+     * The ML-KEM-1024 vectors of the official suite: the same known-answer discipline the 768
+     * holds, for the third registry entry's second lattice. The suite's private key and
+     * ciphertext answer the suite's secret, and the suite's message as the randomness answers
+     * the suite's ciphertext, so a wrong-but-self-consistent implementation cannot pass.
+     */
+    @Test
+    fun testTheMlKem1024VectorsOfTheOfficialSuitePass() {
+        val kem = vectors.filter { it.algorithm == "ml-kem-1024" }
+        check(kem.isNotEmpty()) { "the resources hold no ml-kem-1024 vectors: run bin/pq_vectors.py" }
+        for (vector in kem) {
+            val privateKey = MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_1024, hex(vector.input.getValue("privateKey")))
+            val secret = MLKEMExtractor(privateKey).extractSecret(hex(vector.expected.getValue("ciphertext")))
+            assertContentEquals(hex(vector.expected.getValue("sharedSecret")), secret,
+                "the 1024 decapsulation of ${vector.provenance.getValue("entry")} answers the suite's secret")
+
+            val publicKey = MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_1024, hex(vector.input.getValue("publicKey")))
+            val encapsulation = MLKEMGenerator(FixedRandomness(hex(vector.input.getValue("message")))).generateEncapsulated(publicKey)
+            assertContentEquals(hex(vector.expected.getValue("ciphertext")), encapsulation.encapsulation,
+                "the 1024 encapsulation of ${vector.provenance.getValue("entry")} answers the suite's ciphertext")
+            assertContentEquals(hex(vector.expected.getValue("sharedSecret")), encapsulation.secret,
+                "the 1024 encapsulation of ${vector.provenance.getValue("entry")} answers the suite's secret")
+        }
+    }
+
     @Test
     fun testTheHybridFixtureVectorPasses() {
         val fixture = vectors.filter { it.algorithm == "hybrid-x25519-mlkem768-aes256gcm" && it.failureMode == null }

@@ -19,9 +19,10 @@ def main() -> None:
         raise SystemExit(2)
     suite_path, out_dir = sys.argv[1], sys.argv[2]
     take = int(sys.argv[3]) if len(sys.argv) > 3 else 5
+    # the algorithm the suite names: the file's own name carries it, the 768 the default
+    algorithm = "ml-kem-1024" if "1024" in os.path.basename(suite_path) else "ml-kem-768"
 
     entries = re.findall(r'count = (\d+)\n(.*?)(?=count = \d+|\Z)', open(suite_path).read(), re.S)
-    algorithm = "ml-kem-768"
     written = 0
     for count, body in entries:
         if written >= take:

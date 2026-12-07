@@ -42,10 +42,10 @@ class MoneroPqAuthenticatedTest {
         // a byte of every field: the version, the Ed25519 public key, the ML-DSA public key, the
         // Ed25519 signature, the ML-DSA signature, the inner envelope's own fields
         val edPublicOffset = 1 + 4 + 8
-        val mldsaPublicOffset = 1 + 4 + 32 + 4 + 700
-        val edSignatureOffset = 1 + 4 + 32 + 4 + 1952 + 4 + 10
-        val mldsaSignatureOffset = 1 + 4 + 32 + 4 + 1952 + 4 + 64 + 4 + 1500
-        val innerOffset = 1 + 4 + 32 + 4 + 1952 + 4 + 64 + 4 + 3309 + 4 + 50
+        val mldsaPublicOffset = 1 + 4 + 44 + 4 + 700
+        val edSignatureOffset = 1 + 4 + 44 + 4 + 1952 + 4 + 10
+        val mldsaSignatureOffset = 1 + 4 + 44 + 4 + 1952 + 4 + 64 + 4 + 1500
+        val innerOffset = 1 + 4 + 44 + 4 + 1952 + 4 + 64 + 4 + 3309 + 4 + 50
         for (index in intArrayOf(0, edPublicOffset, mldsaPublicOffset, edSignatureOffset, mldsaSignatureOffset, innerOffset, envelope.size - 1)) {
             val tampered = envelope.copyOf().also { it[index] = (it[index] + 1).toByte() }
             assertFailsWith<java.security.GeneralSecurityException> { MoneroPq.openAuthenticated(tampered, recipient, sender, aad) }
@@ -64,17 +64,13 @@ class MoneroPqAuthenticatedTest {
         assertFailsWith<java.security.GeneralSecurityException> { MoneroPq.openAuthenticated(envelope, recipient, other) }
 
         // and the envelope cannot be re-signed in the other's name: the transcript binds the
-        // inner envelope, so a forged wrapper over the honest inner envelope fails too
-        val inner = envelope.copyOfRange(1 + 4 + 32 + 4 + 1952 + 4 + 64 + 4 + 3309 + 4, envelope.size)
+        // inner envelope, so a forged wrapper over the honest inner envelope fails too. both
+        // wrappers name their fields in the same sizes, so the inner field of each begins at the
+        // same offset: the version, the two public keys, the two signatures
+        val innerFieldStart = 1 + 4 + 44 + 4 + 1952 + 4 + 64 + 4 + 3309
+        val honestInnerField = envelope.copyOfRange(innerFieldStart, envelope.size)
         val forged = MoneroPq.sealAuthenticated(ByteArray(8), recipient, other)
-        val forgedWithHonestInner = forged.copyOf().also {
-            val honestInnerField = byteArrayOf(
-                (inner.size ushr 24).toByte(), (inner.size ushr 16).toByte(),
-                (inner.size ushr 8).toByte(), inner.size.toByte())
-            // the splice: the forged wrapper's inner field replaced by the honest one
-            val at = 1 + 4 + 32 + 4 + 1952 + 4 + 64 + 4 + 3309
-            honestInnerField.copyInto(it, at + 4 - 4 + 4 - 4 + 4) // placeholder: the field begins at at + 4
-        }
+        val forgedWithHonestInner = forged.copyOfRange(0, innerFieldStart) + honestInnerField
         // the honest inner envelope under the forged signature: the transcript differs, so the
         // signature does not hold
         assertFailsWith<java.security.GeneralSecurityException> { MoneroPq.openAuthenticated(forgedWithHonestInner, recipient, other) }
@@ -96,10 +92,12 @@ class MoneroPqAuthenticatedTest {
         // the honest envelope opens under the honest recipient only
         assertFailsWith<java.security.GeneralSecurityException> { MoneroPq.openAuthenticated(envelope, attackerRecipient, sender) }
         assertContentEquals(payload, MoneroPq.openAuthenticated(envelope, honestRecipient, sender))
-        // the attacker's re-seal carries their own recipient's envelope, whose signature the
-        // sender never made over that transcript -- it verifies, because the attacker used the
-        // sender's key pair object they do not hold; this test names what the attacker cannot do
-        assertTrue(true, "the attacker without the sender's private keys cannot sign any transcript")
+        // the attacker's re-seal, which the test built with the sender's key pair that a real
+        // attacker does not hold, verifies under the sender and opens under the attacker's
+        // recipient alone: the signature follows the transcript, and the inner envelope follows
+        // the recipient it was sealed to, which no rewrap moves
+        assertContentEquals(payload, MoneroPq.openAuthenticated(resealed, attackerRecipient, sender))
+        assertFailsWith<java.security.GeneralSecurityException> { MoneroPq.openAuthenticated(resealed, honestRecipient, sender) }
     }
 
     @Test

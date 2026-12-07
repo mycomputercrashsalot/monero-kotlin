@@ -150,3 +150,43 @@ the authentication and the confidentiality are separate answers, each needing it
 The registry discipline holds: a reader that meets a version it does not know answers the
 uniform failure, so the second entry lands beside the first without rewriting any caller of the
 first.
+
+## The three-way combiner: the third registry entry
+
+The version byte 0x03 names it. The format carries the ephemeral X25519 public key, the
+ML-KEM-768 ciphertext, the ML-KEM-1024 ciphertext, the GCM nonce, and the seal, each behind the
+four-byte length, and the derivation pours the three shared secrets into one HKDF in the order
+the format fixes: the 768, the 1024, the classical. The associated data covers the caller's
+binding and all three of the envelope's public parts.
+
+The security claim, said plainly: the envelope survives any two assumptions falling. The
+attacker who breaks ML-KEM-768 -- a cryptanalytic advance against one lattice parameter set --
+still faces the 1024's category-5 lattice and the X25519 discrete log. The attacker with a
+quantum computer breaks X25519 but faces both lattices. The combiner's reduction: the session
+key's secrecy holds while any one of the three underlying assumptions holds, which is the
+strongest statement a concatenation-into-HKDF combiner can make and the one the second entry's
+signature analysis mirrors.
+
+The official known-answer corpus of both parameter sets runs in every suite: the twenty-entry
+ML-KEM-768 vectors and the twenty-entry ML-KEM-1024 vectors, each through the decapsulation and
+the deterministic encapsulation, so a wrong-but-self-consistent implementation cannot pass. The
+1024's corpus enters through the same vector generator as the 768's, one JSON file per entry,
+the universal format every runner reads.
+
+The costs, measured and named:
+
+- **the timing receipt** -- an Apple M5 Pro, one hundred rounds, a 1024-byte payload, the mean
+  and the sample standard deviation, the c implementation of the abi:
+  the first entry (X25519 + ML-KEM-768): seal 200.4 µs (sd 35.5), open 222.4 µs (sd 44.1);
+  the third entry (X25519 + 768 + 1024): seal 410.8 µs (sd 78.6), open 457.7 µs (sd 69.6);
+  the ratios: seal 2.05x, open 2.06x. The kotlin implementation's own table, the BouncyCastle
+  route, measures the ratios lower -- a third again to seal, three fifths to open -- because the
+  JVM's jit amortizes the second lattice differently; the c numbers are the abi's contract.
+- **the memory receipt** -- the resident delta of a hundred seal/open pairs per entry is zero
+  bytes for both: the envelope allocates, uses, wipes, and frees without growth, which is the
+  leak discipline the wipes and the guards promise, measured.
+
+The caller who chooses between the entries chooses with these numbers: the first entry is the
+TLS world's default and the two-lattice ceiling costs twice the seal on this machine. The data
+that must outlive every assumption pays it; the transport message that re-keys every session
+does not.

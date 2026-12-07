@@ -432,4 +432,188 @@ object MoneroPq {
     private fun decodeMldsaPrivate(encoded: ByteArray): org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters =
         org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters(
             org.bouncycastle.pqc.crypto.mldsa.MLDSAParameters.ml_dsa_65, encoded)
+
+    /**
+     * A key pair of the third registry entry: the X25519 half, the ML-KEM-768 half, and the
+     * ML-KEM-1024 half. The three-way combiner means the envelope survives any two assumptions
+     * falling: the attacker who breaks one lattice still faces the other and the classical
+     * discrete log, and the attacker with a quantum computer faces both lattices.
+     */
+    class MoneroPqTripleKeyPair(
+        val x25519Public: PublicKey,
+        val x25519Private: PrivateKey,
+        val mlkem768Public: MLKEMPublicKeyParameters,
+        val mlkem768Private: MLKEMPrivateKeyParameters,
+        val mlkem1024Public: MLKEMPublicKeyParameters,
+        val mlkem1024Private: MLKEMPrivateKeyParameters,
+    )
+
+    /** The version byte of the third registry entry, the three-way combiner. */
+    private const val TRIPLE_VERSION: Int = 3
+
+    /** The length in bytes of the ML-KEM-1024 ciphertext that the third entry carries. */
+    private const val MLKEM1024_CIPHERTEXT_LENGTH: Int = 1568
+
+    /**
+     * Generates a triple key pair: the X25519 halves, the ML-KEM-768 halves, and the ML-KEM-1024
+     * halves, whose secrets the envelope's derivation pours together.
+     */
+    fun generateTripleKeyPair(): MoneroPqTripleKeyPair {
+        val x25519 = KeyPairGenerator.getInstance("XDH")
+        x25519.initialize(NamedParameterSpec.X25519)
+        val x25519Pair = x25519.generateKeyPair()
+        val kem768 = MLKEMKeyPairGenerator()
+        kem768.init(MLKEMKeyGenerationParameters(randomness, MLKEMParameters.ml_kem_768))
+        val pair768 = kem768.generateKeyPair()
+        val kem1024 = MLKEMKeyPairGenerator()
+        kem1024.init(MLKEMKeyGenerationParameters(randomness, MLKEMParameters.ml_kem_1024))
+        val pair1024 = kem1024.generateKeyPair()
+        return MoneroPqTripleKeyPair(
+            x25519Pair.public,
+            x25519Pair.private,
+            pair768.public as MLKEMPublicKeyParameters,
+            pair768.private as MLKEMPrivateKeyParameters,
+            pair1024.public as MLKEMPublicKeyParameters,
+            pair1024.private as MLKEMPrivateKeyParameters,
+        )
+    }
+
+    /**
+     * Seals the plaintext with the three-way combiner: the ML-KEM-768 ciphertext, the ML-KEM-1024
+     * ciphertext, and the ephemeral X25519 public key all in the envelope, the three shared
+     * secrets poured into one derivation. The version byte 0x03 names the entry; a reader of the
+     * first or second entry answers the uniform failure for it, and a reader of this one answers
+     * it for theirs.
+     */
+    fun encryptTriple(plaintext: ByteArray, recipient: MoneroPqTripleKeyPair, aad: ByteArray = ByteArray(0)): ByteArray {
+        // the two post-quantum halves: the encapsulations to both the recipient's lattice keys
+        val encapsulation768 = MLKEMGenerator(randomness).generateEncapsulated(recipient.mlkem768Public)
+        val encapsulation1024 = MLKEMGenerator(randomness).generateEncapsulated(recipient.mlkem1024Public)
+        val pqSecret768 = encapsulation768.secret
+        val pqSecret1024 = encapsulation1024.secret
+
+        // the classical half: an ephemeral X25519 whose public key the envelope carries
+        val ephemeral = KeyPairGenerator.getInstance("XDH")
+        ephemeral.initialize(NamedParameterSpec.X25519)
+        val ephemeralPair = ephemeral.generateKeyPair()
+        val agreement = KeyAgreement.getInstance("XDH")
+        agreement.init(ephemeralPair.private)
+        agreement.doPhase(recipient.x25519Public, true)
+        val classicalSecret = agreement.generateSecret()
+
+        // the three-way derivation: all three secrets poured into one HKDF, in the fixed order
+        // the format names -- the 768, the 1024, the classical -- which the differential pins
+        val sessionKey = deriveTripleSessionKey(pqSecret768, pqSecret1024, classicalSecret, aad)
+
+        val nonce = ByteArray(NONCE_LENGTH)
+        randomness.nextBytes(nonce)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
+        val x25519PublicBytes = ephemeralPair.public.encoded
+        val ciphertext768 = encapsulation768.encapsulation
+        val ciphertext1024 = encapsulation1024.encapsulation
+        cipher.updateAAD(aad)
+        cipher.updateAAD(x25519PublicBytes)
+        cipher.updateAAD(ciphertext768)
+        cipher.updateAAD(ciphertext1024)
+        val sealed = cipher.doFinal(plaintext)
+
+        val out = java.io.ByteArrayOutputStream()
+        out.write(TRIPLE_VERSION)
+        writeLengthPrefixed(out, x25519PublicBytes)
+        writeLengthPrefixed(out, ciphertext768)
+        writeLengthPrefixed(out, ciphertext1024)
+        writeLengthPrefixed(out, nonce)
+        writeLengthPrefixed(out, sealed)
+        val envelope = out.toByteArray()
+        pqSecret768.fill(0)
+        pqSecret1024.fill(0)
+        classicalSecret.fill(0)
+        sessionKey.fill(0)
+        return envelope
+    }
+
+    /**
+     * Opens an envelope that [encryptTriple] sealed. Every failure answers the one exception of
+     * the first entry, whatever check fell.
+     */
+    fun decryptTriple(envelope: ByteArray, recipient: MoneroPqTripleKeyPair, aad: ByteArray = ByteArray(0)): ByteArray {
+        try {
+            return decryptTripleUniform(envelope, recipient, aad)
+        } catch (t: Exception) {
+            failUniform()
+        }
+    }
+
+    private fun decryptTripleUniform(envelope: ByteArray, recipient: MoneroPqTripleKeyPair, aad: ByteArray): ByteArray {
+        val input = java.io.ByteArrayInputStream(envelope)
+        if (input.read() != TRIPLE_VERSION) failUniform()
+
+        val x25519PublicBytes = readLengthPrefixed(input)
+        val ciphertext768 = readLengthPrefixed(input)
+        val ciphertext1024 = readLengthPrefixed(input)
+        val nonce = readLengthPrefixed(input)
+        val sealed = readLengthPrefixed(input)
+        if (x25519PublicBytes.size != X25519_PUBLIC_LENGTH) failUniform()
+        if (ciphertext768.size != MLKEM_CIPHERTEXT_LENGTH) failUniform()
+        if (ciphertext1024.size != MLKEM1024_CIPHERTEXT_LENGTH) failUniform()
+        if (nonce.size != NONCE_LENGTH) failUniform()
+        if (sealed.size < SESSION_KEY_LENGTH / 2) failUniform()
+        if (input.available() != 0) failUniform()
+
+        // the ephemeral's shape before any cryptography runs, so a malformed one pays the parse
+        // class's time and the deep failures stay within two percent of each other
+        val ephemeralPublic = try {
+            java.security.KeyFactory.getInstance("XDH").generatePublic(java.security.spec.X509EncodedKeySpec(x25519PublicBytes))
+        } catch (t: Exception) {
+            failUniform()
+        }
+
+        try {
+            // the two decapsulations with the recipient's lattice private keys
+            val pqSecret768 = MLKEMExtractor(recipient.mlkem768Private).extractSecret(ciphertext768)
+            val pqSecret1024 = MLKEMExtractor(recipient.mlkem1024Private).extractSecret(ciphertext1024)
+            try {
+                val agreement = KeyAgreement.getInstance("XDH")
+                agreement.init(recipient.x25519Private)
+                agreement.doPhase(ephemeralPublic, true)
+                val classicalSecret = agreement.generateSecret()
+                try {
+                    val sessionKey = deriveTripleSessionKey(pqSecret768, pqSecret1024, classicalSecret, aad)
+                    try {
+                        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
+                        cipher.updateAAD(aad)
+                        cipher.updateAAD(x25519PublicBytes)
+                        cipher.updateAAD(ciphertext768)
+                        cipher.updateAAD(ciphertext1024)
+                        return cipher.doFinal(sealed)
+                    } finally {
+                        sessionKey.fill(0)
+                    }
+                } finally {
+                    classicalSecret.fill(0)
+                }
+            } finally {
+                pqSecret768.fill(0)
+                pqSecret1024.fill(0)
+            }
+        } catch (t: GeneralSecurityException) {
+            throw t
+        }
+    }
+
+    /** the three-way derivation: the 768, the 1024, the classical, in the order the format names */
+    private fun deriveTripleSessionKey(pqSecret768: ByteArray, pqSecret1024: ByteArray, classicalSecret: ByteArray, aad: ByteArray): ByteArray {
+        val all = pqSecret768 + pqSecret1024 + classicalSecret
+        try {
+            val generator = HKDFBytesGenerator(SHA256Digest())
+            generator.init(HKDFParameters(all, DERIVATION_SALT.toByteArray(Charsets.US_ASCII), aad))
+            val sessionKey = ByteArray(SESSION_KEY_LENGTH)
+            generator.generateBytes(sessionKey, 0, SESSION_KEY_LENGTH)
+            return sessionKey
+        } finally {
+            all.fill(0)
+        }
+    }
 }
