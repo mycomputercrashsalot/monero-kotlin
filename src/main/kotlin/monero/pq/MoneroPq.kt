@@ -261,4 +261,175 @@ object MoneroPq {
         }
         return bytes
     }
+
+    /**
+     * A signing pair of the second registry entry: the Ed25519 half for the classical
+     * authentication, the ML-DSA-65 half for the post-quantum one. Either half alone carries the
+     * authentication through its own transition; the pair holds both.
+     */
+    class MoneroPqSigningKeyPair(
+        val ed25519Public: ByteArray,
+        val ed25519Private: ByteArray,
+        val mldsa65Public: ByteArray,
+        val mldsa65Private: ByteArray,
+    )
+
+    /** The version byte of the authenticated envelope, the second registry entry. */
+    private const val AUTHENTICATED_VERSION: Int = 0x02
+
+    /** The length in bytes of the Ed25519 public key that the second entry carries, the X.509
+     * encoding of the raw thirty-two, which the format holds the way it holds the X25519 half. */
+    private const val ED25519_PUBLIC_LENGTH: Int = 44
+
+    /** The length in bytes of the Ed25519 signature that the second entry carries. */
+    private const val ED25519_SIGNATURE_LENGTH: Int = 64
+
+    /** The length in bytes of the ML-DSA-65 public key that the second entry carries. */
+    private const val MLDSA65_PUBLIC_LENGTH: Int = 1952
+
+    /** The length in bytes of the ML-DSA-65 signature that the second entry carries. */
+    private const val MLDSA65_SIGNATURE_LENGTH: Int = 3309
+
+    /**
+     * Generates a signing pair whose halves every implementation of the second entry accepts.
+     */
+    fun generateSigningKeyPair(): MoneroPqSigningKeyPair {
+        val ed = java.security.KeyPairGenerator.getInstance("Ed25519").genKeyPair()
+        val mldsa = org.bouncycastle.pqc.crypto.mldsa.MLDSAKeyPairGenerator()
+        mldsa.init(org.bouncycastle.pqc.crypto.mldsa.MLDSAKeyGenerationParameters(
+            java.security.SecureRandom(), org.bouncycastle.pqc.crypto.mldsa.MLDSAParameters.ml_dsa_65))
+        val pair = mldsa.generateKeyPair()
+        val public = pair.public as org.bouncycastle.pqc.crypto.mldsa.MLDSAPublicKeyParameters
+        val private = pair.private as org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters
+        return MoneroPqSigningKeyPair(
+            ed.public.encoded,
+            ed.private.encoded,
+            public.getEncoded(),
+            private.getEncoded(),
+        )
+    }
+
+    /**
+     * Seals the payload to the recipient with the sender's signing pair: the first entry's
+     * envelope whole, wrapped in the hybrid signature that names who sealed it. A channel that
+     * substitutes an envelope of its own cannot sign in the sender's name, so the reader who
+     * holds the sender's public halves tells the honest envelope from the forged one.
+     */
+    fun sealAuthenticated(
+        payload: ByteArray,
+        recipient: MoneroPqKeyPair,
+        sender: MoneroPqSigningKeyPair,
+        aad: ByteArray = ByteArray(0),
+    ): ByteArray {
+        val inner = encrypt(payload, recipient, aad)
+        val transcript = buildTranscript(sender.ed25519Public, sender.mldsa65Public, inner)
+        val edSignature = java.security.Signature.getInstance("Ed25519").run {
+            initSign(java.security.KeyFactory.getInstance("Ed25519").generatePrivate(java.security.spec.PKCS8EncodedKeySpec(sender.ed25519Private)))
+            update(transcript)
+            sign()
+        }
+        val mldsaSignature = org.bouncycastle.pqc.crypto.mldsa.MLDSASigner().run {
+            init(true, decodeMldsaPrivate(sender.mldsa65Private))
+            update(transcript, 0, transcript.size)
+            generateSignature()
+        }
+        val out = java.io.ByteArrayOutputStream()
+        out.write(AUTHENTICATED_VERSION)
+        writeField(out, sender.ed25519Public)
+        writeField(out, sender.mldsa65Public)
+        writeField(out, edSignature)
+        writeField(out, mldsaSignature)
+        writeField(out, inner)
+        return out.toByteArray()
+    }
+
+    /**
+     * Opens an authenticated envelope that [sealAuthenticated] sealed. Every failure answers the
+     * one exception of the first entry: a signature that does not hold, a tampered seal, another
+     * recipient's key, and a version this reader does not open are indistinguishable.
+     */
+    fun openAuthenticated(
+        envelope: ByteArray,
+        recipient: MoneroPqKeyPair,
+        sender: MoneroPqSigningKeyPair,
+        aad: ByteArray = ByteArray(0),
+    ): ByteArray {
+        try {
+            return openAuthenticatedUniform(envelope, recipient, sender, aad)
+        } catch (t: Exception) {
+            throw GeneralSecurityException("the envelope did not open")
+        }
+    }
+
+    private fun openAuthenticatedUniform(
+        envelope: ByteArray,
+        recipient: MoneroPqKeyPair,
+        sender: MoneroPqSigningKeyPair,
+        aad: ByteArray,
+    ): ByteArray {
+        val input = java.io.ByteArrayInputStream(envelope)
+        if (input.read() != AUTHENTICATED_VERSION) failUniform()
+        val edPublic = readLengthPrefixed(input)
+        val mldsaPublic = readLengthPrefixed(input)
+        val edSignature = readLengthPrefixed(input)
+        val mldsaSignature = readLengthPrefixed(input)
+        val inner = readLengthPrefixed(input)
+        if (edPublic.size != ED25519_PUBLIC_LENGTH || mldsaPublic.size != MLDSA65_PUBLIC_LENGTH) failUniform()
+        if (edSignature.size != ED25519_SIGNATURE_LENGTH || mldsaSignature.size != MLDSA65_SIGNATURE_LENGTH) failUniform()
+        if (input.available() != 0) failUniform()
+        // the sender's keys in the envelope must be the keys the reader holds: the signature
+        // binds the transcript, and the reader's binding names whose signature it accepts
+        if (!edPublic.contentEquals(sender.ed25519Public) || !mldsaPublic.contentEquals(sender.mldsa65Public)) failUniform()
+
+        val transcript = buildTranscript(edPublic, mldsaPublic, inner)
+        val edVerified = try {
+            java.security.Signature.getInstance("Ed25519").run {
+                initVerify(java.security.KeyFactory.getInstance("Ed25519").generatePublic(java.security.spec.X509EncodedKeySpec(edPublic)))
+                update(transcript)
+                verify(edSignature)
+            }
+        } catch (t: Exception) {
+            false
+        }
+        if (!edVerified) failUniform()
+        val mldsaVerified = try {
+            org.bouncycastle.pqc.crypto.mldsa.MLDSASigner().run {
+                init(false, decodeMldsaPublic(mldsaPublic))
+                update(transcript, 0, transcript.size)
+                verifySignature(mldsaSignature)
+            }
+        } catch (t: Exception) {
+            false
+        }
+        if (!mldsaVerified) failUniform()
+        return decrypt(inner, recipient, aad)
+    }
+
+    /** writes a field with its four-byte big-endian length prefix */
+    private fun writeField(out: java.io.ByteArrayOutputStream, field: ByteArray) {
+        val length = field.size
+        out.write(length ushr 24)
+        out.write(length ushr 16)
+        out.write(length ushr 8)
+        out.write(length)
+        out.write(field)
+    }
+
+    /** the transcript both signatures cover: the version, both public keys, the inner envelope */
+    private fun buildTranscript(edPublic: ByteArray, mldsaPublic: ByteArray, inner: ByteArray): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        out.write(AUTHENTICATED_VERSION)
+        writeField(out, edPublic)
+        writeField(out, mldsaPublic)
+        writeField(out, inner)
+        return out.toByteArray()
+    }
+
+    private fun decodeMldsaPublic(encoded: ByteArray): org.bouncycastle.pqc.crypto.mldsa.MLDSAPublicKeyParameters =
+        org.bouncycastle.pqc.crypto.mldsa.MLDSAPublicKeyParameters(
+            org.bouncycastle.pqc.crypto.mldsa.MLDSAParameters.ml_dsa_65, encoded)
+
+    private fun decodeMldsaPrivate(encoded: ByteArray): org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters =
+        org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters(
+            org.bouncycastle.pqc.crypto.mldsa.MLDSAParameters.ml_dsa_65, encoded)
 }

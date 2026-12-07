@@ -113,3 +113,40 @@ What it does not guarantee, said plainly:
   trivially satisfied — but a future mode that reuses a session key inherits the bound.
 
 The envelope is a migration bridge with a category-3 ceiling, not a proof of quantum safety.
+
+## The authenticated envelope: the second registry entry
+
+The first entry binds the payload to the recipient and to nothing else; whoever holds the
+recipient's public key can write an envelope, and a channel that substitutes a whole envelope for
+its own seals one the reader cannot tell from the honest one. That is the bridge's gap: a
+migration carries traffic one way, but a foundation has to name who built on it. The second
+registry entry closes it.
+
+The version byte 0x02 names it. The format carries the sender's two public keys, the two
+signatures, and the first entry's envelope whole:
+
+- the version 0x02
+- the sender's Ed25519 public key, 44 bytes of X.509 encoding, behind the four-byte length
+- the sender's ML-DSA-65 public key, 1952 bytes, behind the four-byte length
+- the Ed25519 signature, 64 bytes, behind the four-byte length
+- the ML-DSA-65 signature, 3309 bytes, behind the four-byte length
+- the version 0x01 envelope whole, behind the four-byte length
+
+Both signatures cover the same transcript: the version 0x02, both public keys in their order
+above, and the inner envelope. The reader verifies both; either failure answers the same uniform
+rejection the first entry answers, and no reader accepts an envelope whose signatures do not
+both hold. The hybrid signature holds the same logic the hybrid key agreement holds: an attacker
+must forge under Ed25519 and under ML-DSA-65 both, so the stronger of the two carries the
+authentication through any transition -- the classical half holds it until the quantum arrives,
+the lattice half holds it after.
+
+The sender's key pair is the sender's own hybrid pair: Ed25519 for the classical half,
+ML-DSA-65 for the post-quantum half. The seal of the second entry takes the payload, the
+recipient's hybrid key pair, the sender's signing pair, and the associated data; the open takes
+the envelope, the recipient's private halves, and the sender's public halves. A reader who holds
+only the recipient's key cannot verify; a reader who holds only the sender's key cannot open:
+the authentication and the confidentiality are separate answers, each needing its own half.
+
+The registry discipline holds: a reader that meets a version it does not know answers the
+uniform failure, so the second entry lands beside the first without rewriting any caller of the
+first.
