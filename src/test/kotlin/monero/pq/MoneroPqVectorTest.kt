@@ -77,21 +77,36 @@ class MoneroPqVectorTest {
 
 
     /**
-     * The fixed-seed corpus of the fourth registry entry: the keygen entropy replays the key
-     * pair through the FIPS 205 derivation, and the signature the corpus carries must verify
-     * under the replayed public key. A wrong implementation of the keygen derives a different
-     * key from the same entropy and the test fails at the public key check; a wrong signature
-     * fails at the verification. The corpus is generated, not official: the provenance of
-     * every entry names this, and the NIST ACVP suite arrives with the ACVP conformance track.
+     * The fixed-seed corpus of the fourth registry entry: the portable proof is that the
+     * signature verifies under the expected public key -- any implementation of
+     * SLH-DSA-SHA2-128s answers this, no keygen replay required, which is what makes the
+     * corpus cross-implementation. The keygen replay is the BouncyCastle-specific extra,
+     * drawn from the provenance's entropy with the mapping named as implementation-specific
+     * there; the corpus is generated, not official, and the provenance of every entry says
+     * so, and the NIST ACVP suite arrives with the ACVP conformance track.
      */
     @Test
-    fun testTheAttestationCorpusReplaysAndVerifies() {
+    fun testTheAttestationCorpusVerifiesPortably() {
         val corpus = vectors.filter { it.algorithm == "slh-dsa-sha2-128s" }
         check(corpus.isNotEmpty()) { "the resources hold no slh-dsa-sha2-128s vectors: run AttestationCorpusDump with CORPUS_OUT" }
         check(corpus.size >= 20) { "the corpus holds fewer than the twenty entries the work order names" }
         for (vector in corpus) {
-            // the sequential fixed stream, the same construction the generator used
-            val entropy = hex(vector.input.getValue("keygenEntropy"))
+            MoneroPq.verifyAttestation(hex(vector.input.getValue("message")),
+                hex(vector.expected.getValue("signature")), hex(vector.expected.getValue("publicKey")))
+        }
+    }
+
+    /**
+     * The BouncyCastle keygen replay: the same entropy through the same implementation
+     * reproduces the same public key, the determinism the generator promises. This is the
+     * implementation-specific half of the corpus's story; the portable half is the signature
+     * verification above.
+     */
+    @Test
+    fun testTheAttestationCorpusKeygenReplaysInBouncyCastle() {
+        val corpus = vectors.filter { it.algorithm == "slh-dsa-sha2-128s" }
+        for (vector in corpus) {
+            val entropy = hex(vector.provenance.getValue("keygenEntropy"))
             var consumed = 0
             val random = object : java.security.SecureRandom() {
                 override fun nextBytes(output: ByteArray) {
@@ -106,8 +121,6 @@ class MoneroPqVectorTest {
             val replayed = (pair.public as org.bouncycastle.pqc.crypto.slhdsa.SLHDSAPublicKeyParameters).getEncoded()
             assertContentEquals(hex(vector.expected.getValue("publicKey")), replayed,
                 "the keygen of ${vector.provenance.getValue("entry")} replays the corpus's public key from the entropy")
-            MoneroPq.verifyAttestation(hex(vector.input.getValue("message")),
-                hex(vector.expected.getValue("signature")), replayed)
         }
     }
 
@@ -151,33 +164,92 @@ class MoneroPqVectorTest {
             writer.write(pathBytes)
             writer.write(fileDigest)
         }
-        val derived = digest.digest(manifest.toByteArray())
+        // the domain separation, the same derivation the attestation signed under
+        val theDomain = "MoneroPq-conformance-corpus-manifest-v1".toByteArray(Charsets.US_ASCII)
+        val signedBytes = java.io.ByteArrayOutputStream().use {
+            it.write(theDomain)
+            it.write(manifest.toByteArray())
+            it.toByteArray()
+        }
+        val derived = digest.digest(signedBytes)
         val signed = hex(node.get("manifest").get("digest").asText())
         assertContentEquals(signed, derived,
             "the corpus on disk answers the digest the attestation signed; a file changed after the attestation")
 
-        MoneroPq.verifyAttestation(derived, hex(node.get("signature").asText()), hex(node.get("publicKey").asText()))
+        // the entries array: the attestation lists every file it covers with its own digest;
+        // the runner verifies each one, so the aggregate digest and the per-file record must
+        // agree -- an attestation whose entries disagree with its own manifest is rejected
+        val entries = node.get("entries")
+        org.junit.jupiter.api.Assertions.assertEquals(ordered.size, entries.size(),
+            "the attestation's entry count answers the corpus on disk")
+        for (i in 0 until entries.size()) {
+            val entry = entries.get(i)
+            org.junit.jupiter.api.Assertions.assertEquals(ordered[i].first, entry.get("path").asText(),
+                "the attestation's entry $i names the corpus's file at that position")
+            assertContentEquals(hex(entry.get("sha256").asText()), ordered[i].second,
+                "the attestation's digest for ${ordered[i].first} answers the file on disk")
+        }
+
+        MoneroPq.verifyAttestation(signedBytes, hex(node.get("signature").asText()), hex(node.get("publicKey").asText()))
     }
 
 
     /**
-     * The negative of the corpus attestation: a corpus state the attestation did not sign must
-     * fail the digest check, and a signature over another digest must fail the verification.
-     * The first clause is the digest comparison itself (any change to the corpus changes the
-     * digest); the second proves the attestation's signature carries the digest, not a
-     * formality around it.
+     * The negative of the corpus attestation, on the corpus itself: a corpus state the
+     * attestation did not sign must fail the digest check. The test copies the corpus to a
+     * temporary directory, flips one byte of one vector, rebuilds the manifest, and the
+     * digest it derives must differ from the digest the attestation signed. This is the
+     * enforcement the positive test demonstrates from the other side: the changed file
+     * changes the digest, and the runner that compares them rejects.
      */
     @Test
     fun testTheCorpusAttestationRejectsTheStateItDidNotSign() {
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-        val theSignedDigest = ByteArray(32) { (it * 3).toByte() }
-        val theOtherDigest = ByteArray(32) { (it * 7).toByte() }
-        check(!digest.digest(theSignedDigest).contentEquals(digest.digest(theOtherDigest)))
-        val signer = MoneroPq.generateAttestationKeyPair()
-        val signature = MoneroPq.signAttestation(theSignedDigest, signer)
-        assertFailsWith<java.security.GeneralSecurityException>("the attestation did not hold") {
-            MoneroPq.verifyAttestation(theOtherDigest, signature, signer.slhdsaPublic)
+        val loader = java.lang.Thread.currentThread().contextClassLoader ?: MoneroPqVectorTest::class.java.classLoader
+        val urls = loader.getResources("pq/vectors")
+        val files = mutableListOf<String>()
+        while (urls.hasMoreElements()) {
+            val dir = java.io.File(urls.nextElement().toURI())
+            dir.walkTopDown().filter { it.isFile && it.extension == "json" && it.name != "CORPUS-ATTESTATION.json" }.forEach { files.add(it.absolutePath) }
         }
+        check(files.isNotEmpty()) { "no vectors under pq/vectors" }
+        val attestationFile = java.io.File(java.io.File(files.first()).parentFile, "CORPUS-ATTESTATION.json")
+        val node = com.fasterxml.jackson.databind.ObjectMapper().readTree(attestationFile)
+
+        // the mutated copy: one byte of one vector flipped
+        val temp = java.nio.file.Files.createTempDirectory("the-mutated-corpus")
+        for (path in files) {
+            val destination = temp.resolve(java.io.File(path).name)
+            java.nio.file.Files.copy(java.io.File(path).toPath(), destination, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+        val oneVector = java.io.File(files.first())
+        val mutated = java.nio.file.Files.readAllBytes(oneVector.toPath())
+        mutated[mutated.size / 2] = (mutated[mutated.size / 2].toInt() xor 1).toByte()
+        java.nio.file.Files.write(temp.resolve(oneVector.name), mutated)
+
+        // the manifest of the mutated corpus, the same rule the attestation signed under
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val manifest = java.io.ByteArrayOutputStream()
+        val writer = java.io.DataOutputStream(manifest)
+        val ordered: List<java.io.File> = java.nio.file.Files.list(temp).use { stream ->
+            stream.filter { path -> path.toString().endsWith(".json") && !path.toString().endsWith("CORPUS-ATTESTATION.json") }
+                .map { path -> path.toFile() }.collect(java.util.stream.Collectors.toList())
+        }.sortedBy { file -> file.name }
+        writer.writeInt(ordered.size)
+        for (file in ordered) {
+            val pathBytes = file.name.toByteArray(Charsets.US_ASCII)
+            writer.writeInt(pathBytes.size)
+            writer.write(pathBytes)
+            writer.write(digest.digest(java.nio.file.Files.readAllBytes(file.toPath())))
+        }
+        val derived = digest.digest(manifest.toByteArray())
+        val signed = hex(node.get("manifest").get("digest").asText())
+        check(!derived.contentEquals(signed)) { "the mutated corpus must not answer the signed digest" }
+
+        // and the attestation's signature does not verify over the mutated digest
+        assertFailsWith<java.security.GeneralSecurityException>("the attestation did not hold") {
+            MoneroPq.verifyAttestation(derived, hex(node.get("signature").asText()), hex(node.get("publicKey").asText()))
+        }
+        temp.toFile().deleteRecursively()
     }
 
     @Test

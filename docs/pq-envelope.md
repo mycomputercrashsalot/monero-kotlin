@@ -200,11 +200,15 @@ assumption is the hash function alone -- no lattice, no structured problem, only
 preimage and second-preimage resistance. That is the most conservative post-quantum assumption
 a signature can rest on today, and the doc prices it honestly.
 
-The timing receipt, an Apple M5 Pro, twenty rounds, a forty-eight-byte message, the kotlin
-route: keygen 133.3 ms, **sign 1510.9 ms (sd 293.8), verify 1.0 ms (sd 1.1)**. The asymmetry is
+The timing receipt, measured by the executable receipt the test suite holds
+(`MoneroPqAttestationTimingTest`), ten rounds, a forty-eight-byte message, warmed, this
+machine: keygen 88.6 ms, **sign 643.0 ms (sd 20.6), verify 0.7 ms (sd 0.0)**. The asymmetry is
 the design: signing is a ceremony you hold rarely, verification is a check everyone runs. The
 slow suite is a fact the runner records, not a reason to skip -- the corpus takes under a
-minute of signing and verifies in milliseconds.
+minute of signing and verifies in milliseconds. (An earlier draft of this table carried
+unwarmed first-round numbers, 133.3/1510.9/1.0; the wave-3 red team caught that the receipt
+did not reproduce, and the executable receipt replaced it. The lesson is in the receipts
+discipline: a number without the code that measured it is a memory, not a receipt.)
 
 ### The decision table: where each signature lives
 
@@ -231,6 +235,18 @@ the digest and the runner fails; a forged attestation fails the signature. The p
 the attestation key never persists -- each corpus release attests under a new key, and the
 provenance says so.
 
+### The rejection timings, named honestly
+
+The uniform failure promises one exception type and one message, not one *time*. The rejection
+paths fall into classes with different costs: the format's parse (a wrong version, a bad
+length: around a microsecond), the key decode (a malformed public key: a few microseconds),
+and the cryptography (a signature that does not hold, a seal that does not open: hundreds of
+microseconds to milliseconds). A caller with a stopwatch and a controlled machine can learn
+which class refused a file; what they cannot learn is anything about the key material or the
+payload. The KAT and timing suites hold the deep classes within two percent of each other,
+and that is the promise the registry makes: the uniform failure is about the *cause* being
+indistinguishable, and the honest reader of this doc knows the time still carries the class.
+
 ### The corpus of the fourth entry itself
 
 The attestation corpus is generated, not official: twenty entries whose keygen entropy and
@@ -252,3 +268,82 @@ error; the v2 reader opens the envelope, verifies the attestation, and hands the
 seed plus the attestation's public key -- the caller decides whether that key is the one they
 expected. The implementation waits for the surface wave; the format is written here so the
 surface implements toward a fixed shape and not a sketch.
+
+## The surfaces: the wallet file v2 and the payment request
+
+### The wallet file v2
+
+The first real consumer of the registry. The format: the magic `MPQW`, the version byte
+`0x02`, the registry entry byte (which envelope suite carries the seed -- the registry lives
+inside the format, so a future suite is a field, not a migration), the four-byte length and
+the envelope, and inside it the three length-prefixed fields: the seed, the spend secret key,
+the view secret key.
+
+The reader dispatches on the registry byte and never on a guess. The v2 file opens in a v2
+reader only; a file of another version answers the one uniform error that names the wallet
+file as the reason. The v1 wallet file (the monero-project's own format) is not this format:
+a v1 reader handed this file refuses it on the magic, and this reader handed a v1 file
+refuses it on the magic the same way.
+
+**The writer does not exist yet, by rule**: the reader and the migration are written and
+tested on a fixture wallet first, so the reader is judged against the format's specification
+and not against a writer that could share its own mistakes. The migration path from v1: the
+v1 wallet file's seed and keys are read by the existing wallet code, sealed into the v2
+format under the owner's registry entry of choice, and the v1 file retired; the reader that
+must open both reads the magic and dispatches. The fixture tests hold the rejections the wave
+named: the version boundary, the wrong magic, the unknown registry byte, the entry-file
+mismatch, the tampered envelope, the wrong owner, the truncation battery, the payload
+discipline, and the adversarial length prefixes; the wave-4 red team's probes covered the
+shapes beyond these, and the ones they broke are fixed and pinned.
+
+### The payment request
+
+The object that names an amount, an address, a memo, and an expiry, carried under the second
+entry's authenticated envelope. Inside the payload: the amount as eight little-endian bytes
+(the ecosystem's atomic units), the address and the memo as length-prefixed fields, the
+expiry as eight big-endian epoch milliseconds. **The expiry is enforced at the open**: a
+request whose moment has passed answers the one uniform rejection, not a warning, so a stale
+request cannot be paid by a reader that trusts this object. The clock is the caller's, so the
+tests hold their own clock and the production caller holds the system's.
+
+### The lws channel (the spec draft, the implementation behind a flag to come)
+
+The application-layer hybrid between the wallet and the lws server. The threat: the transport
+is TLS today, which is fine until the harvest-now recordings of today's sessions meet the
+quantum computers of later; the channel's job is that a recorded session is worth nothing
+then.
+
+- **The handshake**: the client generates an ephemeral X25519 + ML-KEM-768 pair (or the
+  combiner, when the policy names it), sends the publics with the channel's own binding
+  (`lws-channel-v1 || the wallet's view key hash || the server's name`), the server answers
+  its halves, both sides derive the session key through the same HKDF the registry's entries
+  use, the channel's salt naming `lws-channel-v1` so no envelope key and no channel key can
+  be confused.
+- **The replay defense**: every request carries a sequence number bound into the channel's
+  associated data. GCM catches modification, never repetition -- a bit-exact replay carries a
+  valid tag, so the tag is not the defense. The server holds the highest sequence it has
+  accepted per channel (the monotonic floor) and a window below it (the reordering allowance);
+  a sequence above the window advances the floor, a sequence inside the window is checked
+  against the window's record and rejected if seen, a sequence below the window is a replay
+  and is rejected. The floor never slides backward, so a recorded session's requests cannot
+  be replayed once the channel has moved past them, and every rejection answers the channel's
+  own uniform failure.
+- **The rekey cadence**: the channel rekeys every 2^20 messages or every hour, whichever
+  comes first, the new keys derived through the same handshake over fresh ephemerals; the
+  old keys are wiped. A session key from yesterday opens nothing from today, by construction.
+- **The failure posture**: what a MITM sees (the handshake's publics, the lengths, the
+  timings -- not the payload), what a recorded session is worth in ten years (nothing, while
+  any one of the handshake's assumptions holds), and what the channel does not promise (the
+  server's identity is the TLS layer's job; the channel does not replace it, it hardens the
+  payload against the future).
+- **The handshake's remaining shape**: the server returns its KEM ciphertext in the same
+  message as its public halves (one round trip, no waiting); the key confirmation is the
+  first encrypted message carrying a fixed label both sides derive (`lws-channel-v1-confirm`
+  hashed with the session key) so both sides prove they hold the same key before any request
+  travels; the rekey's in-flight rule is drain-then-switch -- the requests sealed under the
+  old key that arrive within the window after the rekey message are answered under the old
+  key, and everything after the window is refused; the view-key-hash binding is *derived*,
+  not traveled -- both sides hash the view key into the channel's associated data at the
+  handshake, so the binding never crosses the wire as a separable field.
+- **The client side implements behind a flag**; the server proposal goes to vtnerd only
+  through Sean, with the spec as the offer.

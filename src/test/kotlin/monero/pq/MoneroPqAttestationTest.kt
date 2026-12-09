@@ -38,9 +38,9 @@ class MoneroPqAttestationTest {
         val artifact = "the artifact".toByteArray(Charsets.US_ASCII)
         val signature = MoneroPq.signAttestation(artifact, signer)
         signature[4000] = (signature[4000].toInt() xor 1).toByte()
-        assertFailsWith<java.security.GeneralSecurityException>("the attestation did not hold") {
+        org.junit.jupiter.api.Assertions.assertEquals("the attestation did not hold", assertFailsWith<java.security.GeneralSecurityException> {
             MoneroPq.verifyAttestation(artifact, signature, signer.slhdsaPublic)
-        }
+        }.message)
     }
 
     @Test
@@ -49,9 +49,9 @@ class MoneroPqAttestationTest {
         val artifact = "the artifact that did not change".toByteArray(Charsets.US_ASCII)
         val signature = MoneroPq.signAttestation(artifact, signer)
         val changed = "the artifact that changed".toByteArray(Charsets.US_ASCII)
-        assertFailsWith<java.security.GeneralSecurityException>("the attestation did not hold") {
+        org.junit.jupiter.api.Assertions.assertEquals("the attestation did not hold", assertFailsWith<java.security.GeneralSecurityException> {
             MoneroPq.verifyAttestation(changed, signature, signer.slhdsaPublic)
-        }
+        }.message)
     }
 
     @Test
@@ -60,9 +60,9 @@ class MoneroPqAttestationTest {
         val other = MoneroPq.generateAttestationKeyPair()
         val artifact = "the artifact".toByteArray(Charsets.US_ASCII)
         val signature = MoneroPq.signAttestation(artifact, signer)
-        assertFailsWith<java.security.GeneralSecurityException>("the attestation did not hold") {
+        org.junit.jupiter.api.Assertions.assertEquals("the attestation did not hold", assertFailsWith<java.security.GeneralSecurityException> {
             MoneroPq.verifyAttestation(artifact, signature, other.slhdsaPublic)
-        }
+        }.message)
     }
 
     @Test
@@ -71,9 +71,9 @@ class MoneroPqAttestationTest {
         val artifact = "the artifact".toByteArray(Charsets.US_ASCII)
         val signature = MoneroPq.signAttestation(artifact, signer)
         val truncated = signature.copyOf(7855)
-        assertFailsWith<java.security.GeneralSecurityException>("the attestation did not hold") {
+        org.junit.jupiter.api.Assertions.assertEquals("the attestation did not hold", assertFailsWith<java.security.GeneralSecurityException> {
             MoneroPq.verifyAttestation(artifact, truncated, signer.slhdsaPublic)
-        }
+        }.message)
     }
 
     @Test
@@ -81,8 +81,8 @@ class MoneroPqAttestationTest {
         val signer = MoneroPq.generateAttestationKeyPair()
         val artifact = "the artifact".toByteArray(Charsets.US_ASCII)
         val signature = MoneroPq.signAttestation(artifact, signer)
-        assertFailsWith<java.security.GeneralSecurityException>("the attestation did not hold") {
+        org.junit.jupiter.api.Assertions.assertEquals("the attestation did not hold", assertFailsWith<java.security.GeneralSecurityException> {
             MoneroPq.verifyAttestation(artifact, signature, signer.slhdsaPublic.copyOf(31))
-        }
+        }.message)
     }
 }

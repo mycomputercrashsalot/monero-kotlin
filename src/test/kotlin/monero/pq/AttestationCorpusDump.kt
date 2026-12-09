@@ -66,7 +66,6 @@ class AttestationCorpusDump {
   "parameterSet": "128s",
   "direction": "verify",
   "input": {
-    "keygenEntropy": "${hex(keygenEntropy.copyOf(1024))}",
     "message": "${hex(message)}"
   },
   "expected": {
@@ -78,7 +77,8 @@ class AttestationCorpusDump {
     "source": "the fixed-seed corpus of the fourth registry entry",
     "suite": "MoneroPq-attestation-corpus",
     "entry": "count-$index",
-    "note": "the keygen entropy and the message derive from the entry's index through SHA-256; the corpus was generated through the BouncyCastle FIPS 205 implementation, not the NIST ACVP suite, which arrives with the ACVP conformance track; a second implementation replays the key pair from the entropy and verifies the signature"
+    "keygenEntropy": "${hex(keygenEntropy.copyOf(1024))}",
+    "note": "the message derives from the entry's index through SHA-256; the corpus was generated through the BouncyCastle FIPS 205 implementation, not the NIST ACVP suite, which arrives with the ACVP conformance track; the proof is portable: any implementation of SLH-DSA-SHA2-128s verifies the signature under the expected public key, no keygen replay required; the keygenEntropy field is provenance only -- BouncyCastle's keygen draws three sixteen-byte seeds from it and the mapping is implementation-specific, so another implementation's replay of the key pair is not part of what these vectors claim"
   }
 }
 """
