@@ -694,4 +694,243 @@ object MoneroPq {
             throw java.security.GeneralSecurityException("the attestation did not hold")
         }
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // the multi-recipient envelope: one payload sealed to n recipients, the payload encrypted
+    // once under one session key, each recipient's wrap of that key independent of the others
+    // ---------------------------------------------------------------------------------------------
+
+    /** The version byte of the multi-recipient envelope, the fourth shape the registry holds. */
+    private const val MULTI_RECIPIENT_VERSION: Int = 0x04
+
+    /** The most recipients one envelope may carry: the format's bound, tested at the boundary
+     * and one past it. */
+    const val MULTI_RECIPIENT_MAXIMUM: Int = 256
+
+    /** The length in bytes of the payload session key each recipient's wrap carries. */
+    private const val MULTI_RECIPIENT_PAYLOAD_KEY_LENGTH: Int = 32
+
+    /**
+     * Seals the plaintext to every recipient in the list: the payload is encrypted once under
+     * one session key, and each recipient holds an independent wrap of that key under their
+     * own encapsulation. A recipient's open reveals nothing about the other recipients' keys:
+     * each wrap derives from its own KEM secret and its own ephemeral agreement alone. The
+     * recipient count is bounded by [MULTI_RECIPIENT_MAXIMUM]; a list beyond the bound
+     * answers the one uniform failure before any cryptography runs.
+     */
+    fun encryptMultiRecipient(
+        plaintext: ByteArray,
+        recipients: List<MoneroPqKeyPair>,
+        aad: ByteArray = ByteArray(0),
+    ): ByteArray {
+        if (recipients.isEmpty() || recipients.size > MULTI_RECIPIENT_MAXIMUM) {
+            failUniform()
+        }
+        // the payload session key, held where the failure path can wipe it
+        var payloadKey: ByteArray? = null
+        try {
+            payloadKey = ByteArray(MULTI_RECIPIENT_PAYLOAD_KEY_LENGTH)
+            randomness.nextBytes(payloadKey!!)
+
+            val out = java.io.ByteArrayOutputStream()
+            out.write(MULTI_RECIPIENT_VERSION)
+            out.write(recipients.size ushr 8)
+            out.write(recipients.size)
+
+            // each recipient's wrap: their own ephemeral X25519, their own ML-KEM-768
+            // encapsulation, their own derivation, their own AES-GCM of the payload key --
+            // the loop's index is the position, because a duplicated recipient's indexOf
+            // would name the first occurrence for both wraps
+            for ((position, recipient) in recipients.withIndex()) {
+                val encapsulation = MLKEMGenerator(randomness).generateEncapsulated(recipient.mlkem768Public)
+                val ephemeral = KeyPairGenerator.getInstance("XDH")
+                ephemeral.initialize(NamedParameterSpec.X25519)
+                val ephemeralPair = ephemeral.generateKeyPair()
+                val agreement = KeyAgreement.getInstance("XDH")
+                agreement.init(ephemeralPair.private)
+                agreement.doPhase(recipient.x25519Public, true)
+                val classicalSecret = agreement.generateSecret()
+                val wrapKey = deriveSessionKey(encapsulation.secret, classicalSecret, aad)
+                val x25519PublicBytes = ephemeralPair.public.encoded
+                // the wrap's associated data binds the recipient count, the caller's
+                // binding, and this recipient's position, so a wrap spliced between
+                // envelopes does not open and the list's order cannot be rearranged
+                val wrapAad = buildMultiRecipientAad(recipients.size, aad, position)
+                val wrapNonce = multiRecipientWrapNonce()
+                val wrapCipher = Cipher.getInstance("AES/GCM/NoPadding")
+                wrapCipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(wrapKey, "AES"), GCMParameterSpec(128, wrapNonce))
+                wrapCipher.updateAAD(wrapAad)
+                val wrapped = wrapCipher.doFinal(payloadKey)
+                writeLengthPrefixed(out, x25519PublicBytes)
+                writeLengthPrefixed(out, encapsulation.encapsulation)
+                writeLengthPrefixed(out, wrapped)
+                encapsulation.secret.fill(0)
+                classicalSecret.fill(0)
+                wrapKey.fill(0)
+            }
+
+            // the payload: one seal under the one session key
+            val nonce = ByteArray(NONCE_LENGTH)
+            randomness.nextBytes(nonce)
+            val payloadAad = buildMultiRecipientAad(recipients.size, aad)
+            val payloadCipher = Cipher.getInstance("AES/GCM/NoPadding")
+            payloadCipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(payloadKey, "AES"), GCMParameterSpec(128, nonce))
+            payloadCipher.updateAAD(payloadAad)
+            val sealed = payloadCipher.doFinal(plaintext)
+            writeLengthPrefixed(out, nonce)
+            writeLengthPrefixed(out, sealed)
+            payloadKey.fill(0)
+            return out.toByteArray()
+        } catch (failure: Exception) {
+            // the seal's failures answer the same uniform rejection the open's do: a caller
+            // must not tell a bad key from a bad cipher from a full pool by the exception's
+            // type -- the process red team found this side still rethrowing
+            payloadKey?.fill(0)
+            failUniform()
+        }
+    }
+
+    /**
+     * Opens the multi-recipient envelope at the recipient the caller names by their position.
+     * Every failure answers the one uniform rejection: a tampered wrap, another position's
+     * keys, a recipient count beyond the bound, and a version this reader does not open are
+     * indistinguishable. The open reads only the named recipient's wrap; the other wraps are
+     * bytes it does not touch.
+     */
+    fun decryptMultiRecipient(
+        envelope: ByteArray,
+        recipient: MoneroPqKeyPair,
+        position: Int,
+        aad: ByteArray = ByteArray(0),
+    ): ByteArray {
+        // the decryption's secrets, held where the failure path can reach them: the wipe is
+        // the standing order, and a local scoped to the try would escape the catch's reach --
+        // the process red team found the earlier placeholder empty, which was worse than no
+        // wipe because it carried the name
+        var pqSecret: ByteArray? = null
+        var classicalSecret: ByteArray? = null
+        var wrapKey: ByteArray? = null
+        var payloadKey: ByteArray? = null
+        try {
+            if (envelope.size < 3 || envelope[0] != MULTI_RECIPIENT_VERSION.toByte()) {
+                failUniform()
+            }
+            val count = ((envelope[1].toInt() and 0xff) shl 8) or (envelope[2].toInt() and 0xff)
+            if (count < 1 || count > MULTI_RECIPIENT_MAXIMUM || position < 0 || position >= count) {
+                failUniform()
+            }
+
+            var cursor = 3
+            var ephemeralPublic: PublicKey? = null
+            var pqCiphertext: ByteArray? = null
+            var wrapped: ByteArray? = null
+            for (i in 0 until count) {
+                val ephemeralField = readLengthPrefixedAt(envelope, cursor) ?: failUniform()
+                val ctField = readLengthPrefixedAt(envelope, ephemeralField.second) ?: failUniform()
+                val wrapField = readLengthPrefixedAt(envelope, ctField.second) ?: failUniform()
+                if (i == position) {
+                    ephemeralPublic = decodeX25519Public(ephemeralField.first)
+                    pqCiphertext = ctField.first
+                    wrapped = wrapField.first
+                }
+                cursor = wrapField.second
+            }
+            if (ephemeralPublic == null || pqCiphertext == null || wrapped == null) {
+                failUniform()
+            }
+            val nonceField = readLengthPrefixedAt(envelope, cursor) ?: failUniform()
+            val sealedField = readLengthPrefixedAt(envelope, nonceField.second) ?: failUniform()
+            if (sealedField.second != envelope.size) {
+                failUniform()
+            }
+
+            // the recipient's wrap: their own decapsulation and agreement
+            pqSecret = MLKEMExtractor(recipient.mlkem768Private).extractSecret(pqCiphertext)
+            val agreement = KeyAgreement.getInstance("XDH")
+            agreement.init(recipient.x25519Private)
+            agreement.doPhase(ephemeralPublic, true)
+            classicalSecret = agreement.generateSecret()
+            wrapKey = deriveSessionKey(pqSecret!!, classicalSecret!!, aad)
+            val wrapAad = buildMultiRecipientAad(count, aad, position)
+            val wrapCipher = Cipher.getInstance("AES/GCM/NoPadding")
+            wrapCipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(wrapKey, "AES"),
+                GCMParameterSpec(128, multiRecipientWrapNonce()))
+            wrapCipher.updateAAD(wrapAad)
+            payloadKey = wrapCipher.doFinal(wrapped)
+
+            // the payload seal
+            val payloadAad = buildMultiRecipientAad(count, aad)
+            val payloadCipher = Cipher.getInstance("AES/GCM/NoPadding")
+            payloadCipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(payloadKey, "AES"),
+                GCMParameterSpec(128, nonceField.first))
+            payloadCipher.updateAAD(payloadAad)
+            val plaintext = payloadCipher.doFinal(sealedField.first)
+            pqSecret!!.fill(0)
+            classicalSecret!!.fill(0)
+            wrapKey!!.fill(0)
+            payloadKey!!.fill(0)
+            return plaintext
+        } catch (failure: Exception) {
+            // every failure answers the one uniform rejection: the JDK's own bad-tag
+            // exception must not escape with its distinguishable type and message, which
+            // the wave-6 red team found this reader doing -- the v1's catch-all is the
+            // pattern the registry holds. the secrets wipe here too: the failure path is
+            // the one the standing order names
+            pqSecret?.fill(0)
+            classicalSecret?.fill(0)
+            wrapKey?.fill(0)
+            payloadKey?.fill(0)
+            failUniform()
+        }
+    }
+
+    /** The shared associated data of the wraps and the payload: the count and the caller's
+     * binding, so the parts of two different envelopes do not splice. The position is the
+     * caller's to name at the wrap -- the seal binds each position's AAD -- because the
+     * recipient list's order is attacker-controlled otherwise: without the position in the
+     * binding, an attacker who reorders the entries or replaces one recipient's entry with
+     * another's changes who opens at which position without detection, which the wave-6
+     * red team demonstrated. */
+    private fun buildMultiRecipientAad(count: Int, aad: ByteArray, position: Int? = null): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        out.write(aad)
+        out.write(count ushr 8)
+        out.write(count)
+        if (position != null) {
+            out.write(position ushr 24)
+            out.write(position ushr 16)
+            out.write(position ushr 8)
+            out.write(position)
+        }
+        return out.toByteArray()
+    }
+
+    /** The wrap nonce: a fixed twelve bytes, safe because each wrap key is unique per
+     * recipient per envelope -- a fresh KEM secret every seal -- so the nonce's uniqueness
+     * holds by construction, not by counting. */
+    private fun multiRecipientWrapNonce(): ByteArray {
+        val nonce = ByteArray(NONCE_LENGTH)
+        val salt = DERIVATION_SALT.toByteArray(Charsets.US_ASCII)
+        System.arraycopy(salt, 0, nonce, 0, NONCE_LENGTH)
+        return nonce
+    }
+
+    /** Reads one length-prefixed field at the offset, answering the bytes and the offset past
+     * them, or null when the envelope ends early or the field runs past it. The subtraction
+     * form of the bound check: an addition would wrap negative past the integer maximum. */
+    private fun readLengthPrefixedAt(envelope: ByteArray, offset: Int): Pair<ByteArray, Int>? {
+        if (offset < 0 || envelope.size < offset + 4) return null
+        val length = ((envelope[offset].toInt() and 0xff) shl 24) or
+            ((envelope[offset + 1].toInt() and 0xff) shl 16) or
+            ((envelope[offset + 2].toInt() and 0xff) shl 8) or
+            (envelope[offset + 3].toInt() and 0xff)
+        if (length < 0 || length > envelope.size - (offset + 4)) return null
+        return Pair(envelope.copyOfRange(offset + 4, offset + 4 + length), offset + 4 + length)
+    }
+
+    /** Decodes the ephemeral X25519 public key from the SPKI bytes the envelope carries. */
+    private fun decodeX25519Public(encoded: ByteArray): PublicKey {
+        return java.security.KeyFactory.getInstance("XDH")
+            .generatePublic(java.security.spec.X509EncodedKeySpec(encoded))
+    }
 }

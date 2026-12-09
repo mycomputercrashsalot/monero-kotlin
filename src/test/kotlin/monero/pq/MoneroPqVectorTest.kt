@@ -184,8 +184,15 @@ class MoneroPqVectorTest {
             }
             // the deterministic final state, pinned: the same seed and the same rounds answer
             // the same final entropy in any conforming implementation
-            println("the $name monte carlo chain's final entropy: " +
-                entropy.joinToString("") { "%02x".format(it) })
+            val expected = when (name) {
+                "768" -> "faf07b1e9aa12b412fad681fe96e4c0920414026a38ad59" +
+                    "cfa198e400862ae2f"
+                else -> "99001ca47d60f3349eb067aeaa6ec321607c3ad3b8e071" +
+                    "b8dd3248851311f5fc"
+            }
+            org.junit.jupiter.api.Assertions.assertEquals(expected,
+                entropy.joinToString("") { "%02x".format(it) },
+                "the $name chain's final entropy answers the pinned value")
         }
     }
 
@@ -270,34 +277,54 @@ class MoneroPqVectorTest {
         val attestationFile = java.io.File(java.io.File(files.first()).parentFile, "CORPUS-ATTESTATION.json")
         val node = com.fasterxml.jackson.databind.ObjectMapper().readTree(attestationFile)
 
-        // the mutated copy: one byte of one vector flipped
+        // the copy: the corpus as the attestation signed it, before any mutation
         val temp = java.nio.file.Files.createTempDirectory("the-mutated-corpus")
         for (path in files) {
             val destination = temp.resolve(java.io.File(path).name)
             java.nio.file.Files.copy(java.io.File(path).toPath(), destination, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         }
         val oneVector = java.io.File(files.first())
+
+        // the manifest of the corpus, the same rule the attestation signed under: the
+        // domain-prefixed derivation, the count, each path and digest in the sorted order.
+        // the positive control comes first -- the unmutated rebuild must answer the signed
+        // digest exactly, proving the rebuild is the same derivation and not a structure
+        // that differs from the signed one by construction (which would make the mutation
+        // vacuous, the finding the broad process red team made)
+        val theDomain = "MoneroPq-conformance-corpus-manifest-v1".toByteArray(Charsets.US_ASCII)
+        fun manifestOf(directory: java.nio.file.Path): ByteArray {
+            // the dump's own rule, exactly: the count and each length-prefixed path and
+            // digest in the sorted order, the domain prepended raw before the hashing
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            val manifest = java.io.ByteArrayOutputStream()
+            val writer = java.io.DataOutputStream(manifest)
+            val ordered: List<java.io.File> = java.nio.file.Files.list(directory).use { stream ->
+                stream.filter { path -> path.toString().endsWith(".json") && !path.toString().endsWith("CORPUS-ATTESTATION.json") }
+                    .map { path -> path.toFile() }.collect(java.util.stream.Collectors.toList())
+            }.sortedBy { file -> file.name }
+            writer.writeInt(ordered.size)
+            for (file in ordered) {
+                val pathBytes = file.name.toByteArray(Charsets.US_ASCII)
+                writer.writeInt(pathBytes.size)
+                writer.write(pathBytes)
+                writer.write(digest.digest(java.nio.file.Files.readAllBytes(file.toPath())))
+            }
+            return theDomain + manifest.toByteArray()
+        }
+        val digestOf = { bytes: ByteArray -> java.security.MessageDigest.getInstance("SHA-256").digest(bytes) }
+        val signed = hex(node.get("manifest").get("digest").asText())
+        // the positive control FIRST, on the unmutated copy: the rebuild answers the signed
+        // digest exactly, proving the derivation is the same one -- only then does the
+        // mutation carry meaning, because a rebuild that differed by construction would
+        // make the negative vacuous (the broad process red team's finding)
+        org.junit.jupiter.api.Assertions.assertArrayEquals(signed, digestOf(manifestOf(temp)),
+            "the faithful rebuild answers the signed digest -- the derivation is the same one")
+
+        // the mutation: one byte of one vector flipped, the digest must move
         val mutated = java.nio.file.Files.readAllBytes(oneVector.toPath())
         mutated[mutated.size / 2] = (mutated[mutated.size / 2].toInt() xor 1).toByte()
         java.nio.file.Files.write(temp.resolve(oneVector.name), mutated)
-
-        // the manifest of the mutated corpus, the same rule the attestation signed under
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-        val manifest = java.io.ByteArrayOutputStream()
-        val writer = java.io.DataOutputStream(manifest)
-        val ordered: List<java.io.File> = java.nio.file.Files.list(temp).use { stream ->
-            stream.filter { path -> path.toString().endsWith(".json") && !path.toString().endsWith("CORPUS-ATTESTATION.json") }
-                .map { path -> path.toFile() }.collect(java.util.stream.Collectors.toList())
-        }.sortedBy { file -> file.name }
-        writer.writeInt(ordered.size)
-        for (file in ordered) {
-            val pathBytes = file.name.toByteArray(Charsets.US_ASCII)
-            writer.writeInt(pathBytes.size)
-            writer.write(pathBytes)
-            writer.write(digest.digest(java.nio.file.Files.readAllBytes(file.toPath())))
-        }
-        val derived = digest.digest(manifest.toByteArray())
-        val signed = hex(node.get("manifest").get("digest").asText())
+        val derived = digestOf(manifestOf(temp))
         check(!derived.contentEquals(signed)) { "the mutated corpus must not answer the signed digest" }
 
         // and the attestation's signature does not verify over the mutated digest
@@ -305,6 +332,45 @@ class MoneroPqVectorTest {
             MoneroPq.verifyAttestation(derived, hex(node.get("signature").asText()), hex(node.get("publicKey").asText()))
         }
         temp.toFile().deleteRecursively()
+    }
+
+    @Test
+    fun testTheMultiRecipientFixtureVectorPasses() {
+        // the wave-6 shape in the corpus at last: one payload sealed to two fixed
+        // recipients, every position opening to the same plaintext
+        val loader = java.lang.Thread.currentThread().contextClassLoader ?: MoneroPqVectorTest::class.java.classLoader
+        val urls = loader.getResources("pq/vectors")
+        val dir = java.io.File(urls.nextElement().toURI())
+        val node = com.fasterxml.jackson.databind.ObjectMapper().readTree(
+            java.io.File(dir, "multi-recipient-fixture.json"))
+        val envelope = hex(node.get("input").get("envelope").asText())
+        val aad = node.get("input").get("aad").asText().toByteArray(Charsets.US_ASCII)
+        val expected = hex(node.get("expected").get("plaintext").asText())
+        for (entry in node.get("input").get("recipients")) {
+            val keypair = MoneroPq.MoneroPqKeyPair(
+                java.security.KeyFactory.getInstance("XDH")
+                    .generatePublic(java.security.spec.X509EncodedKeySpec(hex(entry.get("x25519PublicKey").asText()))),
+                java.security.KeyFactory.getInstance("XDH")
+                    .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(hex(entry.get("x25519PrivateKey").asText()))),
+                MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_768, hex(entry.get("mlkem768PublicKey").asText())),
+                MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, hex(entry.get("mlkem768PrivateKey").asText())))
+            val position = entry.get("position").asInt()
+            val opened = MoneroPq.decryptMultiRecipient(envelope, keypair, position, aad)
+            assertContentEquals(expected, opened, "the position $position opens to the payload")
+        }
+        // the position-bound binding: the first recipient's keys at the second position fail
+        val first = node.get("input").get("recipients").get(0)
+        val keypair = MoneroPq.MoneroPqKeyPair(
+            java.security.KeyFactory.getInstance("XDH")
+                .generatePublic(java.security.spec.X509EncodedKeySpec(hex(first.get("x25519PublicKey").asText()))),
+            java.security.KeyFactory.getInstance("XDH")
+                .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(hex(first.get("x25519PrivateKey").asText()))),
+            MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_768, hex(first.get("mlkem768PublicKey").asText())),
+            MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, hex(first.get("mlkem768PrivateKey").asText())))
+        org.junit.jupiter.api.Assertions.assertEquals("the envelope did not open",
+            assertFailsWith<java.security.GeneralSecurityException> {
+                MoneroPq.decryptMultiRecipient(envelope, keypair, 1, aad)
+            }.message)
     }
 
     @Test

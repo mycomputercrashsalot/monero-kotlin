@@ -250,9 +250,12 @@ indistinguishable, and the honest reader of this doc knows the time still carrie
 ### The corpus of the fourth entry itself
 
 The attestation corpus is generated, not official: twenty entries whose keygen entropy and
-messages derive from the entry's index through SHA-256, replayed through the FIPS 205
-deterministic keygen. The same entropy must reproduce the same public key in any conforming
-implementation, and the signature must verify under it. The provenance of every entry names
+messages derive from the entry's index through SHA-256, replayed through Bouncy Castle's
+own deterministic SLH-DSA keygen. The same seed must answer the same key pair in any
+implementation that holds the same key-derivation convention (BC's), which is a weaker
+portability claim than a standard's -- the vectors' provenance names it, and the process
+red team flagged the earlier draft's FIPS 205 naming, which the generation path does not
+actually follow. The signature must verify under the public key the entry carries. The provenance of every entry names
 this plainly -- the NIST ACVP suite for SLH-DSA sits behind the demo-server registration and
 arrives with the ACVP conformance track, and until then the fixed-seed corpus is the runner's
 judge. The single-implementation caveat is the corpus's named weakness; the second
@@ -261,7 +264,7 @@ implementation (the C or liboqs route) is the follow-up that closes it.
 ### The seed backup shape (the draft)
 
 The seed under the hybrid envelope, the backup attested under SLH-DSA: the format is
-`0x04 || the second entry's envelope || the fourth entry's attestation over the envelope`,
+`0x05 || the second entry's envelope || the fourth entry's attestation over the envelope`,
 where the envelope hides the seed and the attestation names the holder and the moment. The
 migration from today's backups: the v1 reader refuses the 0x04 version with the one uniform
 error; the v2 reader opens the envelope, verifies the attestation, and hands the caller the
@@ -350,43 +353,203 @@ then.
 
 ## The formal lemma: the combiner's indistinguishability (stated, the scope named)
 
-**The lemma.** Let K1, K2, K3 be three key-encapsulation mechanisms whose respective secret
-keys are held by one recipient, and let each Ki satisfy the indistinguishability of its
-encapsulated secret under chosen-plaintext attack (IND-CPA as a KEM: the secret is
-un distinguishable from uniform given the public key and the ciphertext). Let HKDF be modeled
-as a random oracle H. Then the session key
+**The lemma.** Let K1, K2, K3 be three key-encapsulation schemes, each of which answers a
+shared secret that is indistinguishable from uniform given its public key and its ciphertext
+-- for the two lattice KEMs this is ML-KEM's own IND-CPA under the FO transform's post-
+processing, and for the classical half it is the *computational* Diffie-Hellman
+unpredictability of the raw X25519 agreement (the code concatenates the raw secret into the
+HKDF's extract; it does not hash the classical half alone first). The per-scheme hypothesis
+is stated honestly: the raw agreement's bytes are publicly distinguishable from uniform
+(roughly one byte in sixteen fails the u-coordinate membership test), so the classical half
+does not satisfy a uniformity hypothesis on its own -- what it satisfies is that no
+adversary predicts the agreement's value, and the extractor's robustness (the HKDF extract
+over the concatenated inputs) turns that unpredictability into a uniform key. This is the
+weaker hypothesis the shipped derivation actually rests on, named by the broad crypto red
+team after the lemma's earlier draft claimed a hashed agreement the code does not perform.
+Let HKDF's expand be modeled as a random oracle H. Then the session key
 
     K = H(salt, s1 || s2 || s3; info)
 
-where si is the secret encapsulated by Ki and the concatenation order is fixed by the format,
-is indistinguishable from uniform to any adversary that holds the three public keys, the
-envelope (the three ciphertexts and the ephemeral public), and the oracle H, provided at
-least one Ki remains IND-CPA-secure and its ciphertext in the envelope is honestly generated.
+is indistinguishable from uniform to any *passive* adversary that holds the three public
+keys, the envelope, and the oracle H, provided at least one Ki remains secure -- and the
+advantage is bounded by the sum of the advantages of the Kems that fall.
 
 **The proof shape (the game hops).**
 
-1. *Game 0* is the real session-key experiment. The adversary sees the envelope and answers a
-   challenge: is K the derived key or a uniform string?
-2. *Hop 1*: replace s1 (the first KEM's secret) with a uniform string. The IND-CPA property of
-   K1 bounds the distinguishing advantage of this hop by Adv^K1-ind-CPA. The envelope's
-   ciphertext c1 is unchanged (the KEM's ciphertext does not carry the secret's identity).
-3. *Hop 2 and Hop 3*: the same replacement for s2 and s3, each bounded by its own KEM's
-   advantage. After the three hops, the derivation's input is a uniform 96-byte string to the
-   adversary, whichever KEMs it can break.
-4. *Hop 4*: the random oracle's output on a uniform high-entropy input is uniform. The
-   adversary cannot query H on the derived input (it holds no information about the uniform
-   si beyond what the broken KEMs leak, and at least one si is uniform and independent of the
-   adversary's view), so K is indistinguishable from uniform, and the total advantage is
-   bounded by the sum of the broken KEMs' advantages.
+1. *Game 0* is the real session-key experiment against a passive adversary.
+2. *The reduction that carries "at least one" -- say it is K1 that holds.* Hop 1 replaces s1
+   with a uniform string. If the adversary distinguishes this hop, we build the
+   distinguisher against K1 itself: run the adversary with s1 drawn from K1's real
+   encapsulation or from the challenger's uniform hand, and whatever advantage it shows is
+   K1's advantage. So the hop costs at most Adv^K1.
+3. *With s1 uniform in the adversary's view*, the derivation's input now contains thirty-two
+   uniform bytes the adversary cannot predict, independent of everything else it holds.
+   However many of K2 and K3 have fallen, their secrets contribute at most structure the
+   adversary already sees; the union bound over the remaining hops' costs is
+   Adv^K2 + Adv^K3, each hop replacing its secret with uniform under its own reduction.
+4. *The oracle closes it.* After the hops, K is H applied to an input holding at least one
+   uniform, unpredictable thirty-two-byte block. The adversary's oracle queries cannot
+   include this input (it cannot guess the uniform block with better than negligible
+   probability), so K is uniform in its view, and the total advantage is bounded by the sum
+   of the broken schemes' advantages -- the ones that hold contribute their own reductions'
+   bounds, and the sum is what the combiner costs an adversary who must beat them all.
+
+**The derivation's shape across the registry's entries.** The first entry and the
+multi-recipient's wraps share one derivation function and one salt: the v4 wrap key is
+byte-for-byte the v1 session key as a function of the KEM secret, the classical secret, and
+the associated data. No practical break follows -- an attacker who holds an honest v4 wrap
+and crafts a v1 envelope with the matching parts cannot forge the GCM tag without the key,
+and the tag is the barrier -- but the barrier is the tag's authenticity, not a separation of
+the shapes' keys. The third entry's derivation differs by construction (its 96-byte
+triple-secret IKM cannot equal a 64-byte v1 IKM as an HMAC input). The per-shape derivation
+domains -- a shape tag in the salt or the info, so v1 and v4 stop sharing a KDF -- are the
+wave-11 hardening, recorded here because the broad crypto red team found the sharing and
+the format migration that closes it must not break the pinned differentials quietly.
 
 **What this statement covers and what it does not.** The lemma covers the combiner and the
-derivation only: the claim that the session key is uniform while any one assumption holds. It
-does not cover the GCM mode above the key (the AEAD's security is inherited from AES-GCM's
-own analysis under a uniform key), the authenticity of the second entry's signatures (the
-hybrid signature's EUF-CMA is the concatenation of the two signature schemes' EUF-CMA
-properties under the transcript's fixed encoding), or the side channels (the timing and the
-memory behavior are measured, not proven). The lemma is stated in the standard game-hopping
-style; it has not been machine-checked, and the honest scope is this page: a reviewer who
-owes us nothing can read the four hops and check each bound against the KEMs' own IND-CPA
-claims. The hax/Hacspec encoding toward F* is the follow-up the work order names, and its
-arrival does not change the lemma, only the confidence in the bookkeeping.
+derivation only, against a *passive* adversary: the recorded envelope, the public keys, and
+no oracle but H. The deployed reader answers an open-oracle (a caller who learns whether an
+envelope opened), and that game needs the KEMs' IND-CCA -- which the FO transform gives the
+lattice KEMs and which the hashed classical half inherits from the HKDF's extract -- so the
+lemma's assumption is named per scheme in the form each scheme actually provides it. The
+GCM mode above the key, the authenticity of the second entry's signatures, and the side
+channels are outside the claim; they are measured, not proven. The lemma is stated in the
+standard game-hopping style and has not been machine-checked; the hax/Hacspec encoding
+toward F* is the follow-up, and its arrival changes the confidence in the bookkeeping, not
+the lemma.
+
+**The second entry's transcript and what a verify-only consumer must check.** The v2
+transcript covers the version, both sender keys, and the inner envelope, but not the
+caller's associated data: a signed envelope presented under a different claimed aad passes
+both signature checks and only the inner decrypt rejects. Every reader in this registry
+opens the full envelope (the decrypt is the check), so the gap is closed in practice -- but
+a future verify-only API must bind the aad into the transcript or refuse to serve one, and
+that rule is recorded here before any such API exists. The same paragraph names the
+stripping shape: the v2 wrapper's inner field is a complete, valid v1 envelope, and because
+the registry never retires a reader, a recipient who is handed the unwrapped inner envelope
+opens it with the sender's authentication silently gone -- which is exactly what the second
+entry exists to close. A v2-aware consumer checks the version byte before choosing the
+reader; a consumer that cannot check versions must not accept envelopes from strangers.
+
+## The real-world shapes: the multi-recipient envelope and the rotation drill
+
+### The multi-recipient envelope (version 0x04)
+
+One payload sealed to N recipients, the payload encrypted once under one session key, each
+recipient holding an independent wrap of that key under their own ML-KEM-768 encapsulation and
+their own ephemeral X25519 agreement. The format: the version byte, the two-byte recipient
+count (bounded at 256, the bound tested at the boundary and one past it), then per recipient
+the length-prefixed ephemeral public, the ciphertext, and the wrapped payload key, then the
+payload's own nonce and seal. The wraps' and the payload's associated data bind the recipient
+count and the caller's binding, so the parts of two envelopes do not splice.
+
+**The independence property**: a recipient's open reads only their own wrap -- the other
+recipients' wraps are bytes it never touches -- so tampering one recipient's wrap does not
+break another's open, and a recipient's open reveals nothing about the other recipients'
+keys. The wrap key is unique per recipient per envelope for an *honest* sender (a fresh KEM
+secret every seal), so the fixed wrap nonce's uniqueness holds by construction, not by
+counting -- the honest-sender scope the broad crypto red team asked to have named. A sender
+whose randomness repeats can produce two wraps under one key and one nonce, and nothing in
+the format detects it; the mitigation is the sender's own randomness discipline, and the
+per-shape derivation domains of the wave-11 hardening narrow the blast radius further. (A
+wrap spliced between envelopes opens at its own GCM layer only when the associated data
+matches; it is the payload seal that fails, and the phrase "does not open" means the whole
+open fails.)
+
+### The rotation drill
+
+The registry's procedure rehearsed on a fixture, a test in CI and not a wiki page: the
+recipient rotates from the first entry's pair to the third entry's triple pair; the old
+envelopes still open (the registry never retires a reader); the new envelopes refuse the old
+reader with the uniform failure; and the re-seal -- open the old, seal under the new -- carries
+the payload byte-for-byte. The wallet runs this drill the day its owner rotates; the CI runs
+it every build.
+
+
+### The streaming envelope
+
+Payloads larger than memory seal and open in chunks. The header is the first entry's own
+envelope (version 0x01) carrying the stream seed and the chunk count (a raw eight-byte
+big-endian field); each chunk is AES-256-GCM under `HKDF(seed, the chunk's index)` with its
+own fresh random nonce -- the per-chunk key differs by index, so nonces never repeat under
+one key -- and the associated data `the caller's binding || the header's SHA-256 || the
+index || the count`, the code's own write order -- so a chunk
+removed fails on the gap the opener walks, a reordered chunk fails on the index, a chunk
+replayed from another stream fails on the header digest, and a replayed chunk of the same
+stream fails on the index that has already moved. The count is bounded at a million chunks;
+the sealer past the count and the opener past the count answer the uniform failure. Sixteen
+mebibytes flow through in one-mebibyte chunks holding never more than one chunk in memory,
+which is the point.
+
+### The replay and the cache posture
+
+The envelope opens (the first three entries) carry no state between calls: every open is its
+own derivation and its own verification, so a caller may cache nothing between envelopes
+except what the caller already holds -- the key pairs and the associated data. The stream
+opener holds state *within* a stream (the seed, the next index, the header digest) by design;
+the caller who caches an opener caches a position in one stream, never a key. The doc names
+what is safe to cache: the key pairs (they are the caller's own), the streams' headers (they
+are sealed), and the openers (they are the position). Nothing else needs caching, and the
+timing of a cached-versus-uncached envelope open is the same derivation both times.
+
+
+## The fuzzing fleet and the crash triage runbook
+
+The fleet holds two lanes. The kotlin's surface fuzzer (`MoneroPqSurfaceFuzzTest`) walks a
+seeded random path across every public surface -- the envelope entries, the wallet file, the
+payment request, the multi-recipient frame, the stream -- asserting the one invariant that
+must never break: every rejection answers its surface's uniform failure, and no other
+exception type escapes. The CI budget runs the pinned seed (the regression corpus: any input
+that ever broke a surface joins the walk's seed list); the nightly budget runs a fresh seed.
+
+The c lane's fuzz suite runs under the address and the undefined-behavior sanitizers in the
+nightly build, and holds its own 387-check battery as the regression corpus.
+
+**The crash triage runbook.** When the fuzzer finds an input that escapes the uniform
+failure:
+
+1. Pin the input: the seed, the round, the surface, and the exception -- the reproduction is
+   the first commit, before any fix.
+2. Classify: a wrong-but-caught exception is a uniformity break (serious); a wrong payload
+   answered is a correctness break (critical); a hang or a memory error under the sanitizers
+   is a safety break (critical).
+3. Fix, then add the pinned input to the walk's seed list -- the corpus grows only when a
+   new branch is found, never on a schedule.
+4. The fix's commit carries the input in its message, so the regression vector's origin
+   travels with the repair.
+
+
+## The operational runbooks
+
+The crash triage runbook (above) covers the fuzzer's findings. These three cover the events
+the program cannot prevent, which the broad process audit found unnamed.
+
+**The PQClean CVE.** When a vulnerability lands in the vendored PQClean (the pin
+`0586a824fc0d49df0b6b6e9179d8d15d06d0974f`): (1) read the advisory and map it to the
+algorithms the c lane uses -- ML-KEM-768 and ML-KEM-1024 only, so an ML-KEM-512 or a
+Dilithium finding does not touch this program; (2) if the finding touches a used algorithm,
+check whether the kotlin's Bouncy Castle and the rust's crates hold the same flaw (three
+implementations, three codebases, three advisory surfaces -- the differential is also a
+diversity); (3) bump the pin to the fixed PQClean, re-run the whole fleet (the KATs prove
+the algorithms still answer), and record the old and the new pins beside each other in the
+pin's README; (4) if the flaw is exploitable through the envelope's own surface, write the
+negative vector that demonstrates the exploit class before the bump, so the corpus grows
+with the lesson.
+
+**The Bouncy Castle release.** The kotlin's BC is the build's pinned `1.80`. A new BC
+release: (1) read the changelog for the ML-KEM, ML-DSA, and SLH-DSA entries; (2) bump the
+dependency, run the family (the KATs, the fixtures, the differentials -- the corpus is the
+judge, and a BC behavior change that breaks a fixture is a finding, not a nuisance); (3) if
+a fixture breaks, determine whether BC changed a serialization or a convention, re-dump the
+affected fixtures, and re-attest the corpus; the differentials against the rust and the c
+lanes decide which side moved.
+
+**The key compromise.** A recipient's key pair that leaks: (1) every envelope sealed to it
+is compromised -- there is no forward secrecy in the registry's shapes, which the threat
+model names; (2) the rotation drill is the response: generate the new pair, re-seal the
+payloads that matter (the drill's `testTheReSealCarriesThePayloadAcrossTheRotation` is the
+proof the path holds), and destroy the old pair's private halves; (3) the old envelopes
+still open -- the registry never retires a reader -- so the destruction of the old *private*
+keys is the caller's step, and no format feature substitutes for it; (4) the multi-recipient
+envelope's independence property limits the blast radius of one recipient's compromise to
+the payloads that recipient could open, not the other recipients' wraps.

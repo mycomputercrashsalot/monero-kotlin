@@ -77,7 +77,7 @@ class MoneroPqAuthenticatedTest {
     }
 
     @Test
-    fun testTheReSealOfAnotherRecipientDoesNotVerify() {
+    fun resealToAnotherKeyFails() {
         // the attacker who holds their own recipient pair cannot relay an honest sender's
         // envelope to their own key: the signature covers the inner envelope whole, and the
         // inner envelope sealed to another recipient is a different transcript
@@ -101,6 +101,98 @@ class MoneroPqAuthenticatedTest {
     }
 
     @Test
+    fun noHalfSignatureOpens() {
+        // the order's own name for this proof: a reader that accepts under one half alone
+        // is a bug. the seal signs the transcript with both halves; this test replaces the
+        // ML-DSA half with a signature from another key over the same transcript, so the
+        // Ed25519 half alone still verifies and the hybrid must still refuse
+        val recipient = MoneroPq.generateKeyPair()
+        val sender = MoneroPq.generateSigningKeyPair()
+        val other = MoneroPq.generateSigningKeyPair()
+        val payload = "the payload of the half-signature test".toByteArray(Charsets.US_ASCII)
+        val aad = "the half-signature binding".toByteArray(Charsets.US_ASCII)
+        val envelope = MoneroPq.sealAuthenticated(payload, recipient, sender, aad)
+
+        // the other sender signs the same transcript with their ML-DSA half
+        val inner = extractInnerEnvelope(envelope)
+        val transcript = buildTheTranscript(sender.ed25519Public, sender.mldsa65Public, inner)
+        val otherMldsa = org.bouncycastle.pqc.crypto.mldsa.MLDSASigner().run {
+            init(true, decodeTheMldsaPrivate(other.mldsa65Private))
+            update(transcript, 0, transcript.size)
+            generateSignature()
+        }
+
+        // the envelope with the Ed25519 half of the sender and the ML-DSA half of the other
+        // key: one half verifies alone, the pair does not, and the reader refuses
+        val chimera = replaceMldsaSignature(envelope, otherMldsa)
+        org.junit.jupiter.api.Assertions.assertEquals("the envelope did not open",
+            kotlin.test.assertFailsWith<java.security.GeneralSecurityException> {
+                MoneroPq.openAuthenticated(chimera, recipient, sender, aad)
+            }.message)
+    }
+
+    /** one field's length at the offset, the four big-endian bytes */
+    private fun fieldLengthAt(envelope: ByteArray, offset: Int): Int =
+        ((envelope[offset].toInt() and 0xff) shl 24) or
+            ((envelope[offset + 1].toInt() and 0xff) shl 16) or
+            ((envelope[offset + 2].toInt() and 0xff) shl 8) or
+            (envelope[offset + 3].toInt() and 0xff)
+
+    /** one field's bytes at the offset, and the offset past it */
+    private fun fieldAt(envelope: ByteArray, offset: Int): Pair<ByteArray, Int> {
+        val length = fieldLengthAt(envelope, offset)
+        return Pair(envelope.copyOfRange(offset + 4, offset + 4 + length), offset + 4 + length)
+    }
+
+    /** the v2 frame's five fields: the ed public, the mldsa public, the ed signature, the
+     * mldsa signature, the inner v1 envelope */
+    private fun v2Fields(envelope: ByteArray): List<ByteArray> {
+        var cursor = 1
+        val fields = mutableListOf<ByteArray>()
+        for (i in 0 until 5) {
+            val (field, next) = fieldAt(envelope, cursor)
+            fields.add(field)
+            cursor = next
+        }
+        return fields
+    }
+
+    /** the inner v1 envelope, the fifth field */
+    private fun extractInnerEnvelope(envelope: ByteArray): ByteArray = v2Fields(envelope)[4]
+
+    /** the transcript's derivation, the lib's own rule mirrored for the test */
+    private fun buildTheTranscript(edPublic: ByteArray, mldsaPublic: ByteArray, inner: ByteArray): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        out.write(0x02)
+        for (field in listOf(edPublic, mldsaPublic, inner)) {
+            out.write(field.size ushr 24); out.write(field.size ushr 16)
+            out.write(field.size ushr 8); out.write(field.size)
+            out.write(field)
+        }
+        return out.toByteArray()
+    }
+
+    /** the BC ML-DSA private key from the raw seed the signing pair holds */
+    private fun decodeTheMldsaPrivate(raw: ByteArray):
+        org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters =
+        org.bouncycastle.pqc.crypto.mldsa.MLDSAParameters.ml_dsa_65.let {
+            org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters(it, raw)
+        }
+
+    /** rebuilds the envelope with the swapped ML-DSA signature: the same five fields, the
+     * fourth replaced */
+    private fun replaceMldsaSignature(envelope: ByteArray, replacement: ByteArray): ByteArray {
+        val fields = v2Fields(envelope)
+        val out = java.io.ByteArrayOutputStream()
+        out.write(0x02)
+        for (field in listOf(fields[0], fields[1], fields[2], replacement, fields[4])) {
+            out.write(field.size ushr 24); out.write(field.size ushr 16)
+            out.write(field.size ushr 8); out.write(field.size)
+            out.write(field)
+        }
+        return out.toByteArray()
+    }
+
     fun testTheAssociatedDataBindsTheSecondEntry() {
         val recipient = MoneroPq.generateKeyPair()
         val sender = MoneroPq.generateSigningKeyPair()

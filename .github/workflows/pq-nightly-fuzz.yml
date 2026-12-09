@@ -1,0 +1,31 @@
+name: the pq nightly fuzz
+
+# the nightly budget: the surface fuzzer walks with a fresh seed on the schedule. the
+# schedule fires only when this branch lives on github -- until the branch is public the
+# workflow_dispatch trigger carries the budget, and the run id is the fresh seed
+
+on:
+  schedule:
+    - cron: "17 16 * * *"  # 01:17 JST, the quiet hour
+  workflow_dispatch: {}
+
+jobs:
+  the-kotlin-surface-walk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: the fresh-seeded walk
+        env:
+          # the run's own id, a long that differs every run: the walk explores, never re-runs
+          # the pinned ci seed (a non-numeric seed would null the parser and silently pin)
+          FUZZ_SEED: ${{ github.run_id }}
+        run: ./gradlew test --tests "monero.pq.MoneroPqSurfaceFuzzTest" --rerun
+
+# the c lane's fuzz-under-sanitizers job lives in the c repository's own workflow, not here:
+# this workflow's checkout holds the kotlin, and the c lane's build configures the worktree
+# of the monero-c repository -- the earlier draft cmaked the wrong tree, which the process
+# red team found
