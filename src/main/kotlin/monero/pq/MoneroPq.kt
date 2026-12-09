@@ -616,4 +616,82 @@ object MoneroPq {
             all.fill(0)
         }
     }
+    /**
+     * A key pair of the fourth registry entry: the SLH-DSA-SHA2-128s half alone, the
+     * hash-based signature for the artifacts that outlive key rotations. The assumption is the
+     * hash function alone, which is the most conservative post-quantum assumption a signature
+     * can rest on today; no lattice, no structured problem, only SHA-2's preimage and
+     * second-preimage resistance. The signature is eight kilobytes and the signing is slow,
+     * which the decision table in the threat model prices honestly.
+     */
+    class MoneroPqAttestationKeyPair(
+        val slhdsaPublic: ByteArray,
+        val slhdsaPrivate: ByteArray,
+    )
+
+    /** The length in bytes of the SLH-DSA-SHA2-128s public key, which is the seed the tree
+     * grows from: the smallest public key of any post-quantum signature. */
+    private const val SLHDSA_PUBLIC_LENGTH: Int = 32
+
+    /** The length in bytes of the SLH-DSA-SHA2-128s private key. */
+    private const val SLHDSA_PRIVATE_LENGTH: Int = 64
+
+    /** The length in bytes of the SLH-DSA-SHA2-128s signature: the cost of the conservative
+     * assumption, priced in the format's fixed length. */
+    private const val SLHDSA_SIGNATURE_LENGTH: Int = 7856
+
+    /**
+     * Generates an attestation pair whose signature every implementation of the fourth entry
+     * accepts. The pair is for the artifacts that outlive key rotations: a corpus, a release,
+     * a long-life policy statement.
+     */
+    fun generateAttestationKeyPair(): MoneroPqAttestationKeyPair {
+        val generator = org.bouncycastle.pqc.crypto.slhdsa.SLHDSAKeyPairGenerator()
+        generator.init(org.bouncycastle.pqc.crypto.slhdsa.SLHDSAKeyGenerationParameters(
+            java.security.SecureRandom(), org.bouncycastle.pqc.crypto.slhdsa.SLHDSAParameters.sha2_128s))
+        val pair = generator.generateKeyPair()
+        val public = pair.public as org.bouncycastle.pqc.crypto.slhdsa.SLHDSAPublicKeyParameters
+        val private = pair.private as org.bouncycastle.pqc.crypto.slhdsa.SLHDSAPrivateKeyParameters
+        return MoneroPqAttestationKeyPair(public.getEncoded(), private.getEncoded())
+    }
+
+    /**
+     * Signs the artifact under SLH-DSA-SHA2-128s. The signature rests on the hash function
+     * alone: no lattice assumption anywhere in it, so the cryptanalytic advance that breaks a
+     * lattice does not touch this attestation. Sign it once for the artifacts that outlive
+     * key rotations; the envelopes carry the traffic, this carries the record.
+     */
+    fun signAttestation(artifact: ByteArray, signer: MoneroPqAttestationKeyPair): ByteArray {
+        require(signer.slhdsaPrivate.size == SLHDSA_PRIVATE_LENGTH) {
+            "the SLH-DSA private key is not the 64 bytes the fourth entry names"
+        }
+        return org.bouncycastle.pqc.crypto.slhdsa.SLHDSASigner().run {
+            init(true, org.bouncycastle.pqc.crypto.slhdsa.SLHDSAPrivateKeyParameters(
+                org.bouncycastle.pqc.crypto.slhdsa.SLHDSAParameters.sha2_128s, signer.slhdsaPrivate))
+            generateSignature(artifact)
+        }
+    }
+
+    /**
+     * Verifies the attestation. Every failure answers the one uniform rejection the registry
+     * promises: a forged signature, a truncated one, another signer's, and a message that
+     * changed after the signing are indistinguishable to the caller who does not hold the key.
+     */
+    fun verifyAttestation(artifact: ByteArray, signature: ByteArray, signerPublic: ByteArray) {
+        if (signerPublic.size != SLHDSA_PUBLIC_LENGTH) {
+            throw java.security.GeneralSecurityException("the attestation did not hold")
+        }
+        val held = try {
+            org.bouncycastle.pqc.crypto.slhdsa.SLHDSASigner().run {
+                init(false, org.bouncycastle.pqc.crypto.slhdsa.SLHDSAPublicKeyParameters(
+                    org.bouncycastle.pqc.crypto.slhdsa.SLHDSAParameters.sha2_128s, signerPublic))
+                verifySignature(artifact, signature)
+            }
+        } catch (expected: Exception) {
+            throw java.security.GeneralSecurityException("the attestation did not hold")
+        }
+        if (!held) {
+            throw java.security.GeneralSecurityException("the attestation did not hold")
+        }
+    }
 }

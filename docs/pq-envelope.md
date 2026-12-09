@@ -190,3 +190,65 @@ The caller who chooses between the entries chooses with these numbers: the first
 TLS world's default and the two-lattice ceiling costs twice the seal on this machine. The data
 that must outlive every assumption pays it; the transport message that re-keys every session
 does not.
+
+## The long-life attestations: the fourth registry entry
+
+The SLH-DSA-SHA2-128s attestation is not an envelope. It is a signature that stands alone, for
+the artifacts that outlive key rotations: a corpus release, a policy statement, a seed backup's
+provenance. The keys are thirty-two and sixty-four bytes, the signature is 7856, and the
+assumption is the hash function alone -- no lattice, no structured problem, only SHA-2's
+preimage and second-preimage resistance. That is the most conservative post-quantum assumption
+a signature can rest on today, and the doc prices it honestly.
+
+The timing receipt, an Apple M5 Pro, twenty rounds, a forty-eight-byte message, the kotlin
+route: keygen 133.3 ms, **sign 1510.9 ms (sd 293.8), verify 1.0 ms (sd 1.1)**. The asymmetry is
+the design: signing is a ceremony you hold rarely, verification is a check everyone runs. The
+slow suite is a fact the runner records, not a reason to skip -- the corpus takes under a
+minute of signing and verifies in milliseconds.
+
+### The decision table: where each signature lives
+
+| the artifact | the signature | why |
+|---|---|---|
+| an envelope's sender binding | Ed25519 + ML-DSA-65 | the transport message: fast to seal, fast to verify, the hybrid holds both transitions |
+| a corpus release, a vector manifest | SLH-DSA-SHA2-128s | outlives key rotations and lattice cryptanalysis alike; signed once, verified by every runner |
+| a seed backup's provenance | SLH-DSA-SHA2-128s over the hybrid envelope | the envelope hides the seed (X25519 + ML-KEM-768 today, the combiner when the policy says), the attestation names who held it and when |
+| a payment request's expiry | the second entry's hybrid | the request lives minutes, not decades; the fast signature is the honest cost |
+
+The rule in one sentence: **the longer the artifact must stay trustworthy, the more
+conservative the signature that carries it, and the signature is chosen when the artifact is
+written, not when it is attacked.**
+
+### The corpus attestation: the program eats its own cooking
+
+The conformance corpus -- seventy-three vector files, the ML-KEM suites, the envelope fixtures,
+the negatives, the attestation corpus itself -- carries a manifest: every file, sorted by path,
+its SHA-256, the count and each path and digest written in a fixed order. A fresh SLH-DSA pair
+signs the manifest's digest; the attestation travels with the corpus as
+`CORPUS-ATTESTATION.json`; every runner recomputes the manifest from the files it holds and
+verifies the signature. A corpus file changed, added, or removed after the attestation changes
+the digest and the runner fails; a forged attestation fails the signature. The private half of
+the attestation key never persists -- each corpus release attests under a new key, and the
+provenance says so.
+
+### The corpus of the fourth entry itself
+
+The attestation corpus is generated, not official: twenty entries whose keygen entropy and
+messages derive from the entry's index through SHA-256, replayed through the FIPS 205
+deterministic keygen. The same entropy must reproduce the same public key in any conforming
+implementation, and the signature must verify under it. The provenance of every entry names
+this plainly -- the NIST ACVP suite for SLH-DSA sits behind the demo-server registration and
+arrives with the ACVP conformance track, and until then the fixed-seed corpus is the runner's
+judge. The single-implementation caveat is the corpus's named weakness; the second
+implementation (the C or liboqs route) is the follow-up that closes it.
+
+### The seed backup shape (the draft)
+
+The seed under the hybrid envelope, the backup attested under SLH-DSA: the format is
+`0x04 || the second entry's envelope || the fourth entry's attestation over the envelope`,
+where the envelope hides the seed and the attestation names the holder and the moment. The
+migration from today's backups: the v1 reader refuses the 0x04 version with the one uniform
+error; the v2 reader opens the envelope, verifies the attestation, and hands the caller the
+seed plus the attestation's public key -- the caller decides whether that key is the one they
+expected. The implementation waits for the surface wave; the format is written here so the
+surface implements toward a fixed shape and not a sketch.
