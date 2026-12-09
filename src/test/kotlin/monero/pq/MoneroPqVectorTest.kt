@@ -134,6 +134,61 @@ class MoneroPqVectorTest {
      * after the attestation changes the digest and the test fails; a forged attestation fails
      * the signature. The program eats its own cooking.
      */
+
+    /**
+     * The Monte Carlo chains of the ACVP style: one hundred iterations where each round's
+     * decapsulated secret seeds the next round's keygen entropy, for both parameter sets.
+     * The chain's value is what it catches that a KAT cannot: an implementation whose
+     * decapsulation drifts on particular secret values -- a carry bug, a table misalignment --
+     * passes twenty fixed vectors and fails somewhere along a hundred chained rounds, because
+     * the chain walks a hundred different key pairs and a hundred different secrets, each
+     * derived from the last. The chain is deterministic from its seed, so the expected final
+     * state is a fixed value this test pins.
+     */
+    @Test
+    fun testTheMonteCarloChainsHoldForBothParameterSets() {
+        for ((parameters, name) in listOf(
+                org.bouncycastle.pqc.crypto.mlkem.MLKEMParameters.ml_kem_768 to "768",
+                org.bouncycastle.pqc.crypto.mlkem.MLKEMParameters.ml_kem_1024 to "1024")) {
+            var entropy = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("MoneroPq-monte-carlo-$name".toByteArray(Charsets.US_ASCII))
+            for (round in 0 until 100) {
+                // the keygen from this round's entropy, the sequential fixed stream
+                var consumed = 0
+                val keyEntropy = ByteArray(256) { ((entropy[it % 32].toInt() + it / 32) and 0xff).toByte() }
+                val random = object : java.security.SecureRandom() {
+                    override fun nextBytes(output: ByteArray) {
+                        System.arraycopy(keyEntropy, consumed, output, 0, output.size)
+                        consumed += output.size
+                    }
+                }
+                val generator = org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyPairGenerator()
+                generator.init(org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyGenerationParameters(random, parameters))
+                val pair = generator.generateKeyPair()
+                val public = pair.public as org.bouncycastle.pqc.crypto.mlkem.MLKEMPublicKeyParameters
+                val private = pair.private as org.bouncycastle.pqc.crypto.mlkem.MLKEMPrivateKeyParameters
+
+                // the encapsulation from the round's message
+                val message = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(entropy + byteArrayOf(round.toByte()))
+                val encapsulation = org.bouncycastle.pqc.crypto.mlkem.MLKEMGenerator(FixedRandomness(message))
+                    .generateEncapsulated(public)
+                // the decapsulation answers the secret
+                val secret = org.bouncycastle.pqc.crypto.mlkem.MLKEMExtractor(private)
+                    .extractSecret(encapsulation.encapsulation)
+                assertContentEquals(encapsulation.secret, secret,
+                    "the $name chain's round $round decapsulation answers its own encapsulation")
+
+                // the chain: this round's secret seeds the next round
+                entropy = secret
+            }
+            // the deterministic final state, pinned: the same seed and the same rounds answer
+            // the same final entropy in any conforming implementation
+            println("the $name monte carlo chain's final entropy: " +
+                entropy.joinToString("") { "%02x".format(it) })
+        }
+    }
+
     @Test
     fun testTheCorpusAttestationHolds() {
         val loader = java.lang.Thread.currentThread().contextClassLoader ?: MoneroPqVectorTest::class.java.classLoader

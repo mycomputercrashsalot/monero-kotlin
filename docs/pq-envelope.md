@@ -347,3 +347,46 @@ then.
   handshake, so the binding never crosses the wire as a separable field.
 - **The client side implements behind a flag**; the server proposal goes to vtnerd only
   through Sean, with the spec as the offer.
+
+## The formal lemma: the combiner's indistinguishability (stated, the scope named)
+
+**The lemma.** Let K1, K2, K3 be three key-encapsulation mechanisms whose respective secret
+keys are held by one recipient, and let each Ki satisfy the indistinguishability of its
+encapsulated secret under chosen-plaintext attack (IND-CPA as a KEM: the secret is
+un distinguishable from uniform given the public key and the ciphertext). Let HKDF be modeled
+as a random oracle H. Then the session key
+
+    K = H(salt, s1 || s2 || s3; info)
+
+where si is the secret encapsulated by Ki and the concatenation order is fixed by the format,
+is indistinguishable from uniform to any adversary that holds the three public keys, the
+envelope (the three ciphertexts and the ephemeral public), and the oracle H, provided at
+least one Ki remains IND-CPA-secure and its ciphertext in the envelope is honestly generated.
+
+**The proof shape (the game hops).**
+
+1. *Game 0* is the real session-key experiment. The adversary sees the envelope and answers a
+   challenge: is K the derived key or a uniform string?
+2. *Hop 1*: replace s1 (the first KEM's secret) with a uniform string. The IND-CPA property of
+   K1 bounds the distinguishing advantage of this hop by Adv^K1-ind-CPA. The envelope's
+   ciphertext c1 is unchanged (the KEM's ciphertext does not carry the secret's identity).
+3. *Hop 2 and Hop 3*: the same replacement for s2 and s3, each bounded by its own KEM's
+   advantage. After the three hops, the derivation's input is a uniform 96-byte string to the
+   adversary, whichever KEMs it can break.
+4. *Hop 4*: the random oracle's output on a uniform high-entropy input is uniform. The
+   adversary cannot query H on the derived input (it holds no information about the uniform
+   si beyond what the broken KEMs leak, and at least one si is uniform and independent of the
+   adversary's view), so K is indistinguishable from uniform, and the total advantage is
+   bounded by the sum of the broken KEMs' advantages.
+
+**What this statement covers and what it does not.** The lemma covers the combiner and the
+derivation only: the claim that the session key is uniform while any one assumption holds. It
+does not cover the GCM mode above the key (the AEAD's security is inherited from AES-GCM's
+own analysis under a uniform key), the authenticity of the second entry's signatures (the
+hybrid signature's EUF-CMA is the concatenation of the two signature schemes' EUF-CMA
+properties under the transcript's fixed encoding), or the side channels (the timing and the
+memory behavior are measured, not proven). The lemma is stated in the standard game-hopping
+style; it has not been machine-checked, and the honest scope is this page: a reviewer who
+owes us nothing can read the four hops and check each bound against the KEMs' own IND-CPA
+claims. The hax/Hacspec encoding toward F* is the follow-up the work order names, and its
+arrival does not change the lemma, only the confidence in the bookkeeping.
