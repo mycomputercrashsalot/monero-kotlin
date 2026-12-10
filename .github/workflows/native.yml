@@ -40,7 +40,7 @@ jobs:
     env:
       # The release of monero-c whose commit is the pin of the submodule, and the sha256 of each of its archives, from the SHA256SUMS.txt of
       # the release. Change them together with MONERO_C_VERSION of android.yml when the submodule moves to another release
-      MONERO_C_VERSION: 0.5.0-alpha.2
+      MONERO_C_VERSION: 0.5.0-alpha.3
 
     strategy:
       fail-fast: false
@@ -49,27 +49,27 @@ jobs:
           - name: Linux x86_64
             arch: linux-x86_64
             extension: tar.gz
-            sha256: 84ced78d10598fb81cac7e6965bc29355b165102a0d6a8ec873315dfdc130057
+            sha256: 528ea5295fa1f6f67559932ccacce1ee194eac03fe747d5109cd0909b93bfc2c
             files: libmonero_c.so libusb-1.0.so.0
           - name: Linux arm64
             arch: linux-arm64
             extension: tar.gz
-            sha256: 1eb5429a85c378d71fe7af963e3aa2094667b5f7c8b255973a26dc4320277149
+            sha256: 4cd4b83f2d792bed1e5a83e78e7c403baf3fabd6ae4f302a06d25b44a5e4747b
             files: libmonero_c.so libusb-1.0.so.0
           - name: macOS arm64
             arch: mac-arm64
             extension: tar.gz
-            sha256: 93701cd283eed30329ffc8f3c6498acc82ff3d1fb04f7740bb3e0f1fcc0f6af9
+            sha256: 01c305e33b3eba111284b48ad0fac69f29edf27f4996a61ce1199d6d5f2e8cf1
             files: libmonero_c.dylib libusb-1.0.0.dylib
           - name: macOS x86_64
             arch: mac-x86_64
             extension: tar.gz
-            sha256: 79c07d0644662fd4bdf5a03d63940372ccd93d198676fb5f10bd0f5ac86a109f
+            sha256: db8cbf2ceb1dc8307a4ea4f25a507cbbf45102c97cd4d134acc196a7a03a5662
             files: libmonero_c.dylib libusb-1.0.0.dylib
           - name: Windows x86_64
             arch: windows
             extension: zip
-            sha256: f83368396a04c66c6910fcd35c82f86e745c66bd6239021c4a17058df07ae42a
+            sha256: f327c7d1ef5ff21a766bf667494825847d2024d6d056149dda57ce0c7ad57808
             files: libmonero_c.dll libusb-1.0.dll
 
     steps:

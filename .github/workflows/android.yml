@@ -38,8 +38,8 @@ jobs:
     env:
       # The release of monero-c whose commit is the pin of the submodule, and the sha256 of its monero-native-android archive, which is in the
       # SHA256SUMS.txt of the release. Change both, and the version and the sha256 of native.yml, when the submodule moves to another release
-      MONERO_C_VERSION: 0.5.0-alpha.2
-      MONERO_C_ANDROID_SHA256: 925b6baf7e9347ce25cd7cdacfc191f3e63840cf835bfb1b907e00eb5af713c3
+      MONERO_C_VERSION: 0.5.0-alpha.3
+      MONERO_C_ANDROID_SHA256: 6487894c980a52f7209cd995b82518e692122db50c4801727ea936c3346ccae2
 
     steps:
       - name: Checkout repository
