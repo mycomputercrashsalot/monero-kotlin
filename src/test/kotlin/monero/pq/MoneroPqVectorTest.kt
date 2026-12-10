@@ -423,7 +423,7 @@ class MoneroPqVectorTest {
         while (urls.hasMoreElements()) {
             val url = urls.nextElement()
             val dir = java.io.File(url.toURI())
-            dir.walkTopDown().filter { it.isFile && it.extension == "json" && it.name != "CORPUS-ATTESTATION.json" }.forEach { files.add(it.absolutePath) }
+            dir.walkTopDown().filter { it.isFile && it.extension == "json" && it.name != "CORPUS-ATTESTATION.json" && it.name != "fuzz-regression-seeds.json" }.forEach { files.add(it.absolutePath) }
         }
         check(files.isNotEmpty()) { "no vectors under pq/vectors" }
         return files.sorted().map { path ->

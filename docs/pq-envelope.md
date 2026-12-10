@@ -553,3 +553,146 @@ still open -- the registry never retires a reader -- so the destruction of the o
 keys is the caller's step, and no format feature substitutes for it; (4) the multi-recipient
 envelope's independence property limits the blast radius of one recipient's compromise to
 the payloads that recipient could open, not the other recipients' wraps.
+
+## The entropy audit (wave 9's engineering core)
+
+Every randomness source the envelope family draws from, written down and tested for the
+repeated-or-zero state:
+
+- **The JDK's `SecureRandom`** backs the ephemeral X25519 keypairs and the GCM nonces. The
+  implementation resolves to the platform's CSPRNG (on macOS, the `arc4random`-family
+  seeded from the kernel's entropy pool), never blocks, and re-seeds on the pool's own
+  schedule. The envelope asks it for forty-four bytes of public key per seal and twelve of
+  nonce.
+- **Bouncy Castle's `SecureRandom`** (the shared instance the object holds) backs the
+  ML-KEM-768, the ML-KEM-1024, and the HQC-128 keypairs, and the ML-KEM and HQC
+  encapsulations' internal randomness. It delegates to the JDK's source.
+
+The tests (`MoneroPqEntropyAuditTest`) hold the two failure modes the audit names: a
+thousand envelopes repeat no nonce and answer no all-zero one; a hundred keypairs share no
+public half and hold no degenerate one; a hundred seals of one plaintext differ (the
+derivation draws fresh secrets every time); and the four-way combiner, which draws from
+every source at once, repeats nothing across a hundred envelopes. The audit does not and
+cannot prove the CSPRNG's own strength -- that is the platform's claim -- only that the
+family's use of it never repeats or degenerates on this machine.
+
+## The sanitizer matrix on the PQ paths (move 3's third item)
+
+The C fleet's eight test binaries hold three clean passes and one named absence:
+
+- **AddressSanitizer**: 8/8 ctests green, no reports -- no overflow, no use-after-free, no
+  leak on any PQ path (the red team's independent ASAN run of the liboqs differential
+  agrees).
+- **UndefinedBehaviorSanitizer**: 8/8 ctests green, no runtime errors -- no undefined
+  behavior in the C, the C++, or the PQClean paths.
+- **The clang static analyser**: the four PQ implementation and test files analyzed with
+  zero warnings -- the uninitialized-read class MSAN would probe.
+- **MemorySanitizer: unavailable on this platform.** Apple's arm64 toolchain does not ship
+  MSAN (`clang: error: unsupported option '-fsanitize=memory' for target
+  'arm64-apple-darwin25.5.0'`), and MSAN requires every linked library instrumented --
+  including the vendored liboqs static and OpenSSL -- which the platform's absence makes
+  moot. The static analyser's zero-warning pass covers the uninitialized-read class on the
+  family's own code; the honest receipt is the absence, named.
+
+## The per-shape derivation domains (wave 11's decision record)
+
+The first, third, and fourth entries share one derivation salt; the sixth (the quad) began
+the per-shape discipline with its own. The decision this wave records: **the shared salt
+stays for the shapes that already shipped, and the barrier is proven, not assumed.** Three
+folds hold the shapes apart, and `MoneroPqCrossShapeAttackTest` attacks all three:
+
+1. **The derivation inputs differ in length**: the pair's IKM is sixty-four bytes, the
+   triple's ninety-six, the quad's one-twelve. HKDF's extract is length-separated by
+   construction; an attacker who holds every secret of one shape and rebuilds another's
+   key under the same salt still fails the tag, because the IKM they can build is the wrong
+   length for the shape they attack.
+2. **The version byte answers first**: a reader checks its own version before any
+   cryptography, so a spliced envelope never reaches a derivation with the wrong shape.
+3. **The GCM tag binds the whole envelope**: the AAD covers every public field in the
+   shape's own order.
+
+Migrating the shipped shapes to per-shape salts would break every pinned differential in
+the corpus for a barrier the tests prove already holds; the discipline applies forward
+(every new entry takes its own domain, as the quad did) and the old shapes keep theirs.
+
+## The wave-12 trigger watch (written before anything triggers it)
+
+What would move the default suite, and what the family does when it happens:
+
+- **A lattice break** (ML-KEM-768 or -1024 falls): the quad's code-based leg carries the
+  envelope; the default moves from the pair (0x01) to the quad (0x06) by a registry vote,
+  and the readers never retire, so every sealed envelope stays openable. The trigger's
+  evidence bar: a practical break published and reproduced, not an announcement.
+- **A code-based break** (HQC falls): the quad degrades to the triple's assurance; the
+  default stays the pair unless the lattice also fell.
+- **An X25519 break** (the classical leg): every entry shares the classical half, so the
+  response is a new entry with a different classical agreement, not a migration of the
+  shipped ones.
+- **A combiner weakness** (the concatenation-into-HKDF shape falls): the response is a new
+  entry with the robust-combiner shape the research wave holds; the salt-domain separation
+  means the new entry cannot collide with the old derivations.
+- **A dependency CVE**: the three operational runbooks (the PQClean CVE, the Bouncy Castle
+  release, the key compromise) hold the procedure; each names the digest to compare against
+  `SUPPLY-CHAIN-DIGESTS.md` at the wave boundary.
+
+## The suite list's check order (the round-two red team's timing note)
+
+The version check in `decryptWithSuites` answers before any cryptography runs, while a
+binding mismatch pays the full ML-KEM + HKDF + GCM path — a timing difference the red team
+named. The note this file records: the version check belongs to the parse class, the same
+class as the length checks, and the file's own timing discipline (the deep failures within
+two percent of each other, the parse class outside it) already covers the distinction. The
+uniform *message* holds everywhere; the timing story names two classes, not one, as the
+threat model has always held.
+
+## The combiner analysis (move D's research receipt)
+
+What the shipped combiner rests on, what a robust combiner would add, and the cost of the
+upgrade — written as the decision record the wave-12 trigger needs, before anything
+triggers it.
+
+### What rests on what today
+
+Every entry pours its shared secrets into one concatenation and extracts through
+HKDF-SHA256. The security rests on two assumptions:
+
+1. **HKDF's extractor assumption**: SHA-256's HMAC is a computational randomness extractor
+   — that enough min-entropy in the concatenation yields a key indistinguishable from
+   uniform. This is the same assumption the TLS 1.3 key schedule and every HKDF-based
+   hybrid rests on; it is standard, widely reviewed, and not specific to this family.
+2. **The concatenation's shape**: the attacker needs *both* secrets to rebuild the key,
+   because the extractor's input holds both. The lemma this file records (the CDH
+   unpredictability plus the extractor's robustness) is the formal statement.
+
+The shape's known theoretical gap: the concatenation is not a *robust* combiner. If one
+secret is uniform and the other is adversarially chosen (not merely unknown), the standard
+extractor argument still holds *if* the extractor treats its input as one string — which
+HKDF does — but the proof's hygiene is weaker than a dual-PRF construction's. No practical
+attack follows from this gap; it is a proof-shape difference, not a weakness anyone has
+demonstrated.
+
+### What a robust combiner would add
+
+The standard technique: derive two keys independently — one from each secret under its own
+HKDF domain — and combine them with a keyless combiner (XOR, or a hash of both derived
+keys). The result is robust under the weaker assumption that *at least one* secret is
+uniform, without the extractor needing to see the concatenation as one well-formed source.
+
+### The cost
+
+One extra HKDF pass and one hash per derivation — negligible next to the ML-KEM
+encapsulations. The real cost is the format: the derived key changes, so every sealed
+envelope under a robust-combiner entry is a *new entry* — and the salt-domain separation
+(the discipline that began with the quad) guarantees the new derivation cannot collide with
+any shipped one. The migration is the reader-never-retires rule: new seals under the new
+entry, old envelopes open forever.
+
+### The decision
+
+Stay with the concatenation-into-HKDF for every shipped entry. The robust combiner is the
+response shape if the concatenation's proof gap ever becomes an attack — the wave-12
+trigger watch names the evidence bar (a practical break, published and reproduced, not an
+announcement) — and the cost receipt above is the plan for that day: a new entry, the
+salt domain separating it from everything shipped, the corpus growing its fixtures, the
+three lanes each landing their leg. Until then, the standard assumption the whole
+ecosystem shares is the honest thing to rest on.

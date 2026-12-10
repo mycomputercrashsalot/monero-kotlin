@@ -77,6 +77,83 @@ object MoneroPq {
     )
 
     /**
+     * A sender's view of a recipient's key: the two public halves and nothing else. The type
+     * carries no private field, no getter that reaches one, and no method that derives one --
+     * a program that holds a [MoneroPqSenderKey] cannot read the recipient's private key not
+     * by discipline but by construction, because the fields do not exist on the type it
+     * holds. The narrowing happens in one place, [MoneroPqKeyPair.senderKey], which only the
+     * key's owner can call, since only the owner holds the pair.
+     *
+     * This is the typestate pass the plan's fourth move names: the lifecycle encoded in
+     * types, the keys unreadable by default. The honest boundary, which the round-two red
+     * team's finding restated: the narrowing is opt-in -- a program that holds the pair
+     * still reads its private halves, and the pair-based seal remains public for the
+     * callers that own their pairs. What the type guarantees is narrower and true: a
+     * program that holds only a [MoneroPqSenderKey] -- the value a server passes to
+     * untrusted sealing code, the argument a sender receives -- cannot reach the private
+     * halves, because they are not on the type it holds. The wrong program fails to
+     * compile at the moment it matters: when the sender's key is the only key it has.
+     */
+    class MoneroPqSenderKey(
+        val x25519Public: PublicKey,
+        val mlkem768Public: MLKEMPublicKeyParameters,
+    )
+
+    /**
+     * Narrows a pair to the sender's view: the two public halves. The deliberate act of
+     * sharing a key with a sender -- the one place the private halves could leak, and the
+     * owner's choice to make, since only the owner holds the pair.
+     */
+    fun senderKey(of: MoneroPqKeyPair): MoneroPqSenderKey = MoneroPqSenderKey(of.x25519Public, of.mlkem768Public)
+
+    /**
+     * Seals `plaintext` to the recipient that the sender's key names. A program that holds
+     * only a [MoneroPqSenderKey] seals through this entry; the private halves it never held
+     * cannot reach the seal.
+     */
+    fun encrypt(plaintext: ByteArray, recipient: MoneroPqSenderKey, aad: ByteArray = ByteArray(0)): ByteArray =
+        encryptTo(plaintext, recipient.x25519Public, recipient.mlkem768Public, aad)
+
+    /** The core seal: the public halves alone, which is everything the seal ever reads. */
+    private fun encryptTo(plaintext: ByteArray, x25519Public: PublicKey, mlkem768Public: MLKEMPublicKeyParameters, aad: ByteArray): ByteArray {
+        val encapsulation = MLKEMGenerator(randomness).generateEncapsulated(mlkem768Public)
+        val pqSecret = encapsulation.secret
+
+        val ephemeral = KeyPairGenerator.getInstance("XDH")
+        ephemeral.initialize(NamedParameterSpec.X25519)
+        val ephemeralPair = ephemeral.generateKeyPair()
+        val agreement = KeyAgreement.getInstance("XDH")
+        agreement.init(ephemeralPair.private)
+        agreement.doPhase(x25519Public, true)
+        val classicalSecret = agreement.generateSecret()
+
+        val sessionKey = deriveSessionKey(pqSecret, classicalSecret, aad)
+
+        val nonce = ByteArray(NONCE_LENGTH)
+        randomness.nextBytes(nonce)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
+        val x25519PublicBytes = ephemeralPair.public.encoded
+        val mlkemCiphertext = encapsulation.encapsulation
+        cipher.updateAAD(aad)
+        cipher.updateAAD(x25519PublicBytes)
+        cipher.updateAAD(mlkemCiphertext)
+        val sealed = cipher.doFinal(plaintext)
+
+        val out = java.io.ByteArrayOutputStream()
+        out.write(VERSION)
+        writeLengthPrefixed(out, x25519PublicBytes)
+        writeLengthPrefixed(out, mlkemCiphertext)
+        writeLengthPrefixed(out, nonce)
+        writeLengthPrefixed(out, sealed)
+        val envelope = out.toByteArray()
+        pqSecret.fill(0)
+        classicalSecret.fill(0)
+        sessionKey.fill(0)
+        return envelope
+    }
+
+    /**
      * Generates a hybrid key pair for a recipient. The pair holds the X25519 and the ML-KEM-768
      * halves together; a sender needs only the two public halves.
      */
@@ -102,51 +179,8 @@ object MoneroPq {
      * data of `aad` into the authentication: a reader that supplies different associated data, or
      * none, fails. The returned bytes are the envelope, which [decrypt] opens.
      */
-    fun encrypt(plaintext: ByteArray, recipient: MoneroPqKeyPair, aad: ByteArray = ByteArray(0)): ByteArray {
-        // the post-quantum half: the encapsulation to the recipient's ML-KEM-768 public key
-        val encapsulation = MLKEMGenerator(randomness).generateEncapsulated(recipient.mlkem768Public)
-        val pqSecret = encapsulation.secret
-
-        // the classical half: an ephemeral X25519 whose public key the envelope carries
-        val ephemeral = KeyPairGenerator.getInstance("XDH")
-        ephemeral.initialize(NamedParameterSpec.X25519)
-        val ephemeralPair = ephemeral.generateKeyPair()
-        val agreement = KeyAgreement.getInstance("XDH")
-        agreement.init(ephemeralPair.private)
-        agreement.doPhase(recipient.x25519Public, true)
-        val classicalSecret = agreement.generateSecret()
-
-        // the hybrid derivation: both secrets poured into one HKDF, which survives the fall of either
-        val sessionKey = deriveSessionKey(pqSecret, classicalSecret, aad)
-
-        // the seal: AES-256-GCM over the payload, the associated data, and the envelope's public parts
-        val nonce = ByteArray(NONCE_LENGTH)
-        randomness.nextBytes(nonce)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
-        // the secrets of the derivation never outlive the envelope: both shared secrets and the
-        // session key are wiped before the answer returns, the most that a garbage collected
-        // runtime can promise, which the threat model doc names
-        val x25519PublicBytes = ephemeralPair.public.encoded
-        val mlkemCiphertext = encapsulation.encapsulation
-        cipher.updateAAD(aad)
-        cipher.updateAAD(x25519PublicBytes)
-        cipher.updateAAD(mlkemCiphertext)
-        val sealed = cipher.doFinal(plaintext)
-
-        // the envelope: version, the ephemeral public key, the ML-KEM ciphertext, the nonce, the seal
-        val out = java.io.ByteArrayOutputStream()
-        out.write(VERSION)
-        writeLengthPrefixed(out, x25519PublicBytes)
-        writeLengthPrefixed(out, mlkemCiphertext)
-        writeLengthPrefixed(out, nonce)
-        writeLengthPrefixed(out, sealed)
-        val envelope = out.toByteArray()
-        pqSecret.fill(0)
-        classicalSecret.fill(0)
-        sessionKey.fill(0)
-        return envelope
-    }
+    fun encrypt(plaintext: ByteArray, recipient: MoneroPqKeyPair, aad: ByteArray = ByteArray(0)): ByteArray =
+        encryptTo(plaintext, recipient.x25519Public, recipient.mlkem768Public, aad)
 
     /**
      * The one failure that every rejection of the envelope answers, whatever check fell: the
@@ -825,8 +859,100 @@ object MoneroPq {
             all.fill(0)
         }
     }
+
     /**
-     * A key pair of the fourth registry entry: the SLH-DSA-SHA2-128s half alone, the
+     * The suite list of a session: the registry versions the two ends negotiated, in the
+     * order they named them, bound into the authentication of every envelope the session
+     * carries. A reader that holds the list refuses an envelope sealed under another list,
+     * even one whose version the list allows, so an attacker who splices an old session's
+     * envelope into a new session's traffic -- the downgrade the threat model names -- fails
+     * the seal, not the parse.
+     *
+     * The list is canonicalized: the versions sort, so two ends that name the same suites in
+     * different orders still interoperate -- the negotiated set is the binding, not the order
+     * of naming it. The encoding is the length-prefixed sorted version bytes, so the lists
+     * [1, 3] and [1] are different bindings, and no delimiter confusion can make one list
+     * read as another.
+     */
+    class MoneroPqSuiteList internal constructor(versions: IntArray) {
+        private val canonical: ByteArray = run {
+            val sorted = versions.sorted()
+            val out = java.io.ByteArrayOutputStream()
+            out.write(sorted.size)
+            for (version in sorted) out.write(version)
+            out.toByteArray()
+        }
+        private val held: IntArray = versions.copyOf()
+
+        /** The list of the versions this session allows, in the negotiated order. */
+        fun versions(): IntArray = held.copyOf()
+
+        /** The canonical bytes every envelope of the session binds into its authentication. */
+        fun encoded(): ByteArray = canonical.copyOf()
+
+        override fun equals(other: Any?): Boolean = other is MoneroPqSuiteList && versions().contentEquals(other.versions())
+
+        override fun hashCode(): Int = versions().contentHashCode()
+    }
+
+    /** Builds a suite list from the versions the session negotiated, in order. */
+    fun suiteListOf(vararg versions: Int): MoneroPqSuiteList {
+        require(versions.isNotEmpty()) { "the suite list holds at least one version" }
+        require(versions.all { it in 1..6 }) { "every version is one the registry names" }
+        require(versions.toSet().size == versions.size) { "the suite list holds no repeats" }
+        return MoneroPqSuiteList(java.util.Arrays.stream(versions).sorted().toArray())
+    }
+
+    /**
+     * Seals the plaintext to the recipient with the session's suite list bound into the
+     * authentication: the envelope is the first entry's, and the list rides the derivation's
+     * info and the GCM's associated data, so only a reader holding the same list opens it.
+     */
+    fun encryptWithSuites(plaintext: ByteArray, recipient: MoneroPqKeyPair, suites: MoneroPqSuiteList, aad: ByteArray = ByteArray(0)): ByteArray {
+        // the seal writes the first entry's shape, so a list that drops the first version
+        // refuses at the seal rather than sealing an envelope its own reader rejects: the
+        // round-two red team's finding that a [3]-only session sealed then refused its own
+        // envelopes, theShrunkListRefuses passing for the wrong reason
+        require(VERSION in suites.versions()) { "the suite list holds the first entry's version, which this seal writes" }
+        // the first entry's envelope, the list bound in: the derived binding is the
+        // length-prefixed aad with the list's canonical bytes poured after it. the length
+        // prefix is the injectivity the round-two red team's attack proved the bare
+        // concatenation lacks: a seal under the list [3] with the aad {0x02} once opened
+        // under the list [1, 3] with the empty aad, because both bound the same bytes
+        // [0x02, 0x01, 0x03] -- the prefix makes the boundary between the caller's aad and
+        // the list's encoding a fact of the bytes, not a coincidence of the values
+        return encrypt(plaintext, recipient, suitesBinding(suites, aad))
+    }
+
+    /** The session's binding: the four-byte length of the aad, the aad, then the list. */
+    private fun suitesBinding(suites: MoneroPqSuiteList, aad: ByteArray): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        out.write((aad.size ushr 24) and 0xff)
+        out.write((aad.size ushr 16) and 0xff)
+        out.write((aad.size ushr 8) and 0xff)
+        out.write(aad.size and 0xff)
+        out.write(aad)
+        out.write(suites.encoded())
+        return out.toByteArray()
+    }
+
+    /**
+     * Opens an envelope that [encryptWithSuites] sealed, verifying the session's suite list:
+     * the envelope's version must be one the list allows, and the list itself must be the
+     * one the sender bound. An envelope of another session -- an old list, a reordered one,
+     * a superset -- answers the uniform failure.
+     */
+    fun decryptWithSuites(envelope: ByteArray, recipient: MoneroPqKeyPair, suites: MoneroPqSuiteList, aad: ByteArray = ByteArray(0)): ByteArray {
+        // the version must be one the session allows: the envelope's own byte names it, and
+        // a reader of a session that dropped the version refuses it here, at the parse
+        val version = envelope.firstOrNull()?.toInt() ?: failUniform()
+        if (version !in suites.versions()) failUniform()
+        // the list must be the sender's: the binding is the length-prefixed aad with the
+        // list's canonical bytes, and any difference answers the one failure
+        return decrypt(envelope, recipient, suitesBinding(suites, aad))
+    }
+    /**
+     * A key pair of the attestation pair, beside the versioned entries: the SLH-DSA-SHA2-128s half alone, the
      * hash-based signature for the artifacts that outlive key rotations. The assumption is the
      * hash function alone, which is the most conservative post-quantum assumption a signature
      * can rest on today; no lattice, no structured problem, only SHA-2's preimage and

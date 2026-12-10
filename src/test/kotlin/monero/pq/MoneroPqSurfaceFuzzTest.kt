@@ -31,15 +31,21 @@ class MoneroPqSurfaceFuzzTest {
      * replays the history of every break the walk has found -- the corpus grows only when
      * a new branch is found, never on a schedule.
      */
-    private val regressionSeeds = listOf<Long>(
-        20261209L, // the walk's first seed: the uniform-message map's own error (the wallet file's own text)
-    )
+    private val regressionSeeds: List<Long> by lazy {
+        // the corpus file's own list, read once: the seeds live in the attested corpus both
+        // trees hold, so the history travels with the vectors and the append-only discipline
+        // is a file change the attestation signs, not a source edit a refactor can drop
+        val stream = java.io.ByteArrayInputStream(javaClass.getResourceAsStream("/pq/vectors/fuzz-regression-seeds.json")!!.readBytes())
+        val text = String(stream.readAllBytes())
+        Regex(""""seeds"\s*:\s*\[([^]]*)]""").find(text)!!.groupValues[1]
+            .split(",").mapNotNull { it.trim().toLongOrNull() }
+    }
 
     @Test
     fun testTheRandomWalkNeverBreaksTheUniformFailure() {
         val seed = System.getenv("FUZZ_SEED")?.toLongOrNull() ?: 20261209L
         val walk = Walk(seed)
-        val surfaces = listOf("envelope", "walletFile", "paymentRequest", "multiRecipient", "stream")
+        val surfaces = listOf("envelope", "walletFile", "paymentRequest", "multiRecipient", "stream", "quad", "suiteList")
 
         for (round in 0 until 500) {
             val surface = walk.pick(surfaces)
@@ -50,6 +56,8 @@ class MoneroPqSurfaceFuzzTest {
                     "paymentRequest" -> walkThePaymentRequest(walk)
                     "multiRecipient" -> walkTheMultiRecipient(walk)
                     "stream" -> walkTheStream(walk)
+                    "quad" -> walkTheQuad(walk)
+                    "suiteList" -> walkTheSuiteList(walk)
                 }
             } catch (failure: java.security.GeneralSecurityException) {
                 // the uniform failure: the walk's mutation answered a rejection, which is
@@ -59,7 +67,7 @@ class MoneroPqSurfaceFuzzTest {
                     "stream" -> "the stream did not open"
                     "walletFile" -> "the wallet file did not open"
                     "paymentRequest" -> "the payment request did not open"
-                    else -> "the envelope did not open"
+                    else -> "the envelope did not open" // the quad and the suite list answer the envelope's own message
                 }
                 if (failure.message != expected ||
                     failure.javaClass != java.security.GeneralSecurityException::class.java) {
@@ -74,12 +82,53 @@ class MoneroPqSurfaceFuzzTest {
     }
 
     @Test
+    fun testTheManySeedSweepHoldsTheUniformFailure() {
+        // the open-path sweep: ten seeds, each the full walk, the aggregate a nightly can
+        // crank through the FUZZ_SEED and FUZZ_ROUNDS the workflow already names. the seeds
+        // are deterministic (the first ten of the recorded epoch) so the sweep's history is
+        // reproducible; a seed that hears a break joins the corpus's append-only list
+        val rounds = System.getenv("FUZZ_ROUNDS")?.toIntOrNull() ?: 500
+        val sweepSeeds = (0 until 10).map { 20261210L + it }
+        for (seed in sweepSeeds) {
+            val walk = Walk(seed)
+            val surfaces = listOf("envelope", "walletFile", "paymentRequest", "multiRecipient", "stream", "quad", "suiteList")
+            for (round in 0 until rounds) {
+                val surface = walk.pick(surfaces)
+                try {
+                    when (surface) {
+                        "envelope" -> walkTheEnvelope(walk)
+                        "walletFile" -> walkTheWalletFile(walk)
+                        "paymentRequest" -> walkThePaymentRequest(walk)
+                        "multiRecipient" -> walkTheMultiRecipient(walk)
+                        "stream" -> walkTheStream(walk)
+                        "quad" -> walkTheQuad(walk)
+                        "suiteList" -> walkTheSuiteList(walk)
+                    }
+                } catch (failure: java.security.GeneralSecurityException) {
+                    val expected = when (surface) {
+                        "stream" -> "the stream did not open"
+                        "walletFile" -> "the wallet file did not open"
+                        "paymentRequest" -> "the payment request did not open"
+                        else -> "the envelope did not open"
+                    }
+                    if (failure.message != expected ||
+                        failure.javaClass != java.security.GeneralSecurityException::class.java) {
+                        throw AssertionError("the seed $seed at round $round escaped the uniform failure on $surface: ${failure.javaClass.simpleName}: ${failure.message}", failure)
+                    }
+                } catch (failure: Throwable) {
+                    throw AssertionError("the seed $seed at round $round escaped the uniform failure on $surface: ${failure.javaClass.simpleName}: ${failure.message}", failure)
+                }
+            }
+        }
+    }
+
+    @Test
     fun testTheRegressionSeedsReplayTheirHistory() {
         // every seed that ever heard a break replays green: the corpus's own discipline,
         // the list that grows only when a new branch is found
         for (seed in regressionSeeds) {
             val walk = Walk(seed)
-            val surfaces = listOf("envelope", "walletFile", "paymentRequest", "multiRecipient", "stream")
+            val surfaces = listOf("envelope", "walletFile", "paymentRequest", "multiRecipient", "stream", "quad", "suiteList")
             for (round in 0 until 500) {
                 val surface = walk.pick(surfaces)
                 try {
@@ -208,6 +257,58 @@ class MoneroPqSurfaceFuzzTest {
             } catch (failure: java.security.GeneralSecurityException) {
                 // the mutated chunk rejects; the walk continues from the next surface
                 return
+            }
+        }
+    }
+
+    private fun walkTheQuad(walk: Walk) {
+        val recipient = MoneroPq.generateQuadKeyPair()
+        val payload = ByteArray(walk.small()) { walk.byte().toByte() }
+        val envelope = MoneroPq.encryptQuad(payload, recipient)
+        val mutated = envelope.copyOf()
+        // the whole span's fair game: any byte the walk names, and the byte it writes always
+        // differs from the one it finds -- a mutation that writes the same byte is no
+        // mutation, and the walk found one at round 254 once, the honest catch that shaped
+        // this line
+        val at = walk.small() % mutated.size
+        mutated[at] = (mutated[at].toInt() xor (1 + walk.small() % 255)).toByte()
+        try {
+            MoneroPq.decryptQuad(mutated, recipient)
+            // the mutation may land in the sealed payload's own randomness and still open:
+            // a one-byte change in the plaintext's copy the gcm tag answers, so an open here
+            // means the mutation touched nothing the envelope authenticates -- impossible
+            // by the format's design, so the walk treats an open as an escape
+            throw AssertionError("the quad envelope opened under a mutation the tag should answer")
+        } catch (failure: java.security.GeneralSecurityException) {
+            // the uniform rejection: the expected outcome
+        }
+    }
+
+    private fun walkTheSuiteList(walk: Walk) {
+        val recipient = MoneroPq.generateKeyPair()
+        val payload = ByteArray(walk.small()) { walk.byte().toByte() }
+        val suites = MoneroPq.suiteListOf(1, 3)
+        val envelope = MoneroPq.encryptWithSuites(payload, recipient, suites)
+        // the walk mutates either the envelope or the reader's list: both must answer the
+        // one failure, since the binding covers them together
+        if (walk.chance(1, 2)) {
+            val mutated = envelope.copyOf()
+            val at = walk.small() % mutated.size
+            mutated[at] = (mutated[at].toInt() xor (1 + walk.small() % 255)).toByte()
+            try {
+                MoneroPq.decryptWithSuites(mutated, recipient, suites)
+                throw AssertionError("the suite-list envelope opened under a mutation the tag should answer")
+            } catch (failure: java.security.GeneralSecurityException) {
+                // the uniform rejection
+            }
+        } else {
+            // the reader's list differs: a version dropped or another joined
+            val other = if (walk.chance(1, 2)) MoneroPq.suiteListOf(1) else MoneroPq.suiteListOf(1, 3, 4)
+            try {
+                MoneroPq.decryptWithSuites(envelope, recipient, other)
+                throw AssertionError("the suite-list envelope opened under a list the sender did not bind")
+            } catch (failure: java.security.GeneralSecurityException) {
+                // the uniform rejection
             }
         }
     }
