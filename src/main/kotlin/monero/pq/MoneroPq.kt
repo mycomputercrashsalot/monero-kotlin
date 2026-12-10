@@ -20,6 +20,13 @@ import org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyPairGenerator
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMParameters
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMPrivateKeyParameters
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMPublicKeyParameters
+import org.bouncycastle.pqc.crypto.hqc.HQCKEMExtractor
+import org.bouncycastle.pqc.crypto.hqc.HQCKEMGenerator
+import org.bouncycastle.pqc.crypto.hqc.HQCKeyGenerationParameters
+import org.bouncycastle.pqc.crypto.hqc.HQCKeyPairGenerator
+import org.bouncycastle.pqc.crypto.hqc.HQCParameters
+import org.bouncycastle.pqc.crypto.hqc.HQCPrivateKeyParameters
+import org.bouncycastle.pqc.crypto.hqc.HQCPublicKeyParameters
 
 /**
  * A hybrid post-quantum envelope for the bytes an application encrypts at rest: a wallet export, a
@@ -609,6 +616,208 @@ object MoneroPq {
         try {
             val generator = HKDFBytesGenerator(SHA256Digest())
             generator.init(HKDFParameters(all, DERIVATION_SALT.toByteArray(Charsets.US_ASCII), aad))
+            val sessionKey = ByteArray(SESSION_KEY_LENGTH)
+            generator.generateBytes(sessionKey, 0, SESSION_KEY_LENGTH)
+            return sessionKey
+        } finally {
+            all.fill(0)
+        }
+    }
+
+    /**
+     * A key pair of the sixth registry entry, the four-way combiner: the X25519 half, the
+     * ML-KEM-768 half, the ML-KEM-1024 half, and the HQC-128 half. The envelope that this key
+     * seals keeps its confidentiality while any one of the four assumptions holds -- the
+     * classical discrete log, either lattice, or the code-based problem -- which is the
+     * property no lattice-only stack can claim: a full break of structured lattices leaves
+     * the code-based leg standing.
+     *
+     * The HQC half is Bouncy Castle's round-3 shapes (the sixteen-byte shared secret); the
+     * c lane's liboqs 0.16 answers the round-4 thirty-two-byte secret, so the two lanes hold
+     * different vintages of the same scheme and the envelopes are not byte-compatible across
+     * them -- the version skew the threat model names, and the reason the cross-family
+     * differential at this entry runs per-lane while the NIST-anchored known answer pins
+     * each lane's own answers.
+     */
+    class MoneroPqQuadKeyPair(
+        val x25519Public: PublicKey,
+        val x25519Private: PrivateKey,
+        val mlkem768Public: MLKEMPublicKeyParameters,
+        val mlkem768Private: MLKEMPrivateKeyParameters,
+        val mlkem1024Public: MLKEMPublicKeyParameters,
+        val mlkem1024Private: MLKEMPrivateKeyParameters,
+        val hqcPublic: HQCPublicKeyParameters,
+        val hqcPrivate: HQCPrivateKeyParameters,
+    )
+
+    /** The version byte of the sixth registry entry, the four-way combiner. */
+    private const val QUAD_VERSION: Int = 6
+
+    /** The length in bytes of the HQC-128 ciphertext that the sixth entry carries. */
+    private const val HQC_CIPHERTEXT_LENGTH: Int = 4433
+
+    /** The salt of the four-way derivation, its own domain: the per-shape salt discipline
+     *  begins with this entry, so no derivation of another shape can be replayed into it */
+    private const val QUAD_DERIVATION_SALT: String = "MoneroPq-Quad-Envelope-v1"
+
+    /**
+     * Generates a quad key pair: the X25519 halves, both lattice halves, and the code-based
+     * half, whose secrets the envelope's derivation pours together.
+     */
+    fun generateQuadKeyPair(): MoneroPqQuadKeyPair {
+        val x25519 = KeyPairGenerator.getInstance("XDH")
+        x25519.initialize(NamedParameterSpec.X25519)
+        val x25519Pair = x25519.generateKeyPair()
+        val kem768 = MLKEMKeyPairGenerator()
+        kem768.init(MLKEMKeyGenerationParameters(randomness, MLKEMParameters.ml_kem_768))
+        val pair768 = kem768.generateKeyPair()
+        val kem1024 = MLKEMKeyPairGenerator()
+        kem1024.init(MLKEMKeyGenerationParameters(randomness, MLKEMParameters.ml_kem_1024))
+        val pair1024 = kem1024.generateKeyPair()
+        val hqc = HQCKeyPairGenerator()
+        hqc.init(HQCKeyGenerationParameters(randomness, HQCParameters.hqc128))
+        val hqcPair = hqc.generateKeyPair()
+        return MoneroPqQuadKeyPair(
+            x25519Pair.public,
+            x25519Pair.private,
+            pair768.public as MLKEMPublicKeyParameters,
+            pair768.private as MLKEMPrivateKeyParameters,
+            pair1024.public as MLKEMPublicKeyParameters,
+            pair1024.private as MLKEMPrivateKeyParameters,
+            hqcPair.public as HQCPublicKeyParameters,
+            hqcPair.private as HQCPrivateKeyParameters,
+        )
+    }
+
+    /**
+     * Seals the plaintext with the four-way combiner: both lattice ciphertexts, the code-based
+     * ciphertext, and the ephemeral X25519 public key all in the envelope, the four shared
+     * secrets poured into one derivation whose salt names this entry alone. The version byte
+     * 0x06 names the entry; a reader of any other entry answers the uniform failure for it.
+     */
+    fun encryptQuad(plaintext: ByteArray, recipient: MoneroPqQuadKeyPair, aad: ByteArray = ByteArray(0)): ByteArray {
+        val encapsulation768 = MLKEMGenerator(randomness).generateEncapsulated(recipient.mlkem768Public)
+        val encapsulation1024 = MLKEMGenerator(randomness).generateEncapsulated(recipient.mlkem1024Public)
+        val hqcEncapsulation = HQCKEMGenerator(randomness).generateEncapsulated(recipient.hqcPublic)
+        val pqSecret768 = encapsulation768.secret
+        val pqSecret1024 = encapsulation1024.secret
+        val hqcSecret = hqcEncapsulation.secret
+
+        val ephemeral = KeyPairGenerator.getInstance("XDH")
+        ephemeral.initialize(NamedParameterSpec.X25519)
+        val ephemeralPair = ephemeral.generateKeyPair()
+        val agreement = KeyAgreement.getInstance("XDH")
+        agreement.init(ephemeralPair.private)
+        agreement.doPhase(recipient.x25519Public, true)
+        val classicalSecret = agreement.generateSecret()
+
+        val sessionKey = deriveQuadSessionKey(pqSecret768, pqSecret1024, hqcSecret, classicalSecret, aad)
+
+        val nonce = ByteArray(NONCE_LENGTH)
+        randomness.nextBytes(nonce)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
+        val x25519PublicBytes = ephemeralPair.public.encoded
+        val ciphertext768 = encapsulation768.encapsulation
+        val ciphertext1024 = encapsulation1024.encapsulation
+        val hqcCiphertext = hqcEncapsulation.encapsulation
+        cipher.updateAAD(aad)
+        cipher.updateAAD(x25519PublicBytes)
+        cipher.updateAAD(ciphertext768)
+        cipher.updateAAD(ciphertext1024)
+        cipher.updateAAD(hqcCiphertext)
+        val sealed = cipher.doFinal(plaintext)
+
+        val out = java.io.ByteArrayOutputStream()
+        out.write(QUAD_VERSION)
+        writeLengthPrefixed(out, x25519PublicBytes)
+        writeLengthPrefixed(out, ciphertext768)
+        writeLengthPrefixed(out, ciphertext1024)
+        writeLengthPrefixed(out, hqcCiphertext)
+        writeLengthPrefixed(out, nonce)
+        writeLengthPrefixed(out, sealed)
+        val envelope = out.toByteArray()
+        pqSecret768.fill(0)
+        pqSecret1024.fill(0)
+        hqcSecret.fill(0)
+        classicalSecret.fill(0)
+        sessionKey.fill(0)
+        return envelope
+    }
+
+    /**
+     * Opens an envelope that [encryptQuad] sealed. Every failure answers the one exception of
+     * the first entry, whatever check fell, and the secrets of the path wipe on the failure
+     * the same as the return.
+     */
+    fun decryptQuad(envelope: ByteArray, recipient: MoneroPqQuadKeyPair, aad: ByteArray = ByteArray(0)): ByteArray {
+        // the secrets hoisted nullable before the try, so the catch wipes what the path reached,
+        // the same pattern the multi-recipient entry holds
+        var pqSecret768: ByteArray? = null
+        var pqSecret1024: ByteArray? = null
+        var hqcSecret: ByteArray? = null
+        var classicalSecret: ByteArray? = null
+        var sessionKey: ByteArray? = null
+        try {
+            val input = java.io.ByteArrayInputStream(envelope)
+            if (input.read() != QUAD_VERSION) failUniform()
+
+            val x25519PublicBytes = readLengthPrefixed(input)
+            val ciphertext768 = readLengthPrefixed(input)
+            val ciphertext1024 = readLengthPrefixed(input)
+            val hqcCiphertext = readLengthPrefixed(input)
+            val nonce = readLengthPrefixed(input)
+            val sealed = readLengthPrefixed(input)
+            if (x25519PublicBytes.size != X25519_PUBLIC_LENGTH) failUniform()
+            if (ciphertext768.size != MLKEM_CIPHERTEXT_LENGTH) failUniform()
+            if (ciphertext1024.size != MLKEM1024_CIPHERTEXT_LENGTH) failUniform()
+            if (hqcCiphertext.size != HQC_CIPHERTEXT_LENGTH) failUniform()
+            if (nonce.size != NONCE_LENGTH) failUniform()
+            if (sealed.size < SESSION_KEY_LENGTH / 2) failUniform()
+            if (input.available() != 0) failUniform()
+
+            val ephemeralPublic = try {
+                java.security.KeyFactory.getInstance("XDH").generatePublic(java.security.spec.X509EncodedKeySpec(x25519PublicBytes))
+            } catch (t: Exception) {
+                failUniform()
+            }
+
+            pqSecret768 = MLKEMExtractor(recipient.mlkem768Private).extractSecret(ciphertext768)
+            pqSecret1024 = MLKEMExtractor(recipient.mlkem1024Private).extractSecret(ciphertext1024)
+            hqcSecret = HQCKEMExtractor(recipient.hqcPrivate).extractSecret(hqcCiphertext)
+            val agreement = KeyAgreement.getInstance("XDH")
+            agreement.init(recipient.x25519Private)
+            agreement.doPhase(ephemeralPublic, true)
+            classicalSecret = agreement.generateSecret()
+            sessionKey = deriveQuadSessionKey(pqSecret768, pqSecret1024, hqcSecret, classicalSecret, aad)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
+            cipher.updateAAD(aad)
+            cipher.updateAAD(x25519PublicBytes)
+            cipher.updateAAD(ciphertext768)
+            cipher.updateAAD(ciphertext1024)
+            cipher.updateAAD(hqcCiphertext)
+            return cipher.doFinal(sealed)
+        } catch (t: Exception) {
+            failUniform()
+        } finally {
+            // the wipes answer the failure too: a crafted envelope that falls mid-path leaves
+            // nothing of the secrets it touched
+            pqSecret768?.fill(0)
+            pqSecret1024?.fill(0)
+            hqcSecret?.fill(0)
+            classicalSecret?.fill(0)
+            sessionKey?.fill(0)
+        }
+    }
+
+    /** the four-way derivation: the 768, the 1024, the hqc, the classical, in the order the
+     *  format names, under this entry's own salt domain */
+    private fun deriveQuadSessionKey(pqSecret768: ByteArray, pqSecret1024: ByteArray, hqcSecret: ByteArray, classicalSecret: ByteArray, aad: ByteArray): ByteArray {
+        val all = pqSecret768 + pqSecret1024 + hqcSecret + classicalSecret
+        try {
+            val generator = HKDFBytesGenerator(SHA256Digest())
+            generator.init(HKDFParameters(all, QUAD_DERIVATION_SALT.toByteArray(Charsets.US_ASCII), aad))
             val sessionKey = ByteArray(SESSION_KEY_LENGTH)
             generator.generateBytes(sessionKey, 0, SESSION_KEY_LENGTH)
             return sessionKey
