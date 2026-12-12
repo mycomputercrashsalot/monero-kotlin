@@ -8,7 +8,9 @@ import org.junit.jupiter.api.Tag
 
 /**
  * The tests of the wallet file v2: the reader and the migration, judged against a fixture
- * wallet assembled from the specification's bytes -- the writer does not exist yet, by the
+ * wallet assembled from the specification's bytes -- and now the writer's own round trip,
+ * which the reader judges through every entry, the fixture's bytes and the writer's
+ * answering the same parse
  * work order's rule, so the fixture cannot share a writer's mistake. Every rejection answers
  * the one uniform failure that names the wallet file as the reason.
  */
@@ -285,5 +287,81 @@ class MoneroPqWalletFileTest {
         org.junit.jupiter.api.Assertions.assertEquals("the wallet file did not open", assertFailsWith<java.security.GeneralSecurityException> {
             MoneroPqWalletFile.openWalletFileV2(fileWithFour.toByteArray(), owner)
         }.message)
+    }
+
+    /** the writer, phase 2.4: a file this writer answers is a file the reader above opens,
+     *  through every entry the format carries -- the round trip the reader-only state never
+     *  exercised end to end */
+    @Test
+    fun theWriterRoundTripsThroughEveryEntry() {
+        val contents = MoneroPqWalletFile.MoneroPqWalletContents(
+            ByteArray(MoneroPqWalletFile.SEED_LENGTH) { it.toByte() },
+            ByteArray(MoneroPqWalletFile.SECRET_KEY_LENGTH) { (it + 1).toByte() },
+            ByteArray(MoneroPqWalletFile.SECRET_KEY_LENGTH) { (it + 2).toByte() })
+
+        val firstOwner = MoneroPq.generateKeyPair()
+        val firstFile = MoneroPqWalletFile.writeWalletFileV2(contents, firstOwner)
+        val firstOpened = MoneroPqWalletFile.openWalletFileV2(firstFile, firstOwner)
+        org.junit.jupiter.api.Assertions.assertNotNull(firstOpened)
+        org.junit.jupiter.api.Assertions.assertTrue(firstOpened!!.seed.contentEquals(contents.seed))
+
+        val sender = MoneroPq.generateSigningKeyPair()
+        val secondFile = MoneroPqWalletFile.writeWalletFileV2(contents, firstOwner, sender)
+        val secondOpened = MoneroPqWalletFile.openWalletFileV2(secondFile, firstOwner, sender)
+        org.junit.jupiter.api.Assertions.assertNotNull(secondOpened)
+        org.junit.jupiter.api.Assertions.assertTrue(secondOpened!!.spendSecretKey.contentEquals(contents.spendSecretKey))
+
+        val tripleOwner = MoneroPq.generateTripleKeyPair()
+        val thirdFile = MoneroPqWalletFile.writeWalletFileV2(contents, tripleOwner)
+        val thirdOpened = MoneroPqWalletFile.openWalletFileV2(thirdFile, tripleOwner)
+        org.junit.jupiter.api.Assertions.assertNotNull(thirdOpened)
+        org.junit.jupiter.api.Assertions.assertTrue(thirdOpened!!.viewSecretKey.contentEquals(contents.viewSecretKey))
+    }
+
+    /** the writer's rejections: the wrong lengths refuse at the seal, not in the file */
+    @Test
+    fun theWriterRefusesTheWrongLengths() {
+        val bad = MoneroPqWalletFile.MoneroPqWalletContents(
+            ByteArray(31), ByteArray(32), ByteArray(32))
+        val owner = MoneroPq.generateKeyPair()
+        org.junit.jupiter.api.Assertions.assertNotNull(assertFailsWith<IllegalArgumentException> {
+            MoneroPqWalletFile.writeWalletFileV2(bad, owner)
+        }.message)
+    }
+
+    /** the seed backup, the 0x05 draft made real: the seed under the authenticated envelope,
+     *  the envelope under the hash-based signature, the open verifying both */
+    @Test
+    fun theSeedBackupRoundTrips() {
+        val seed = ByteArray(MoneroPqWalletFile.SEED_LENGTH) { (it * 3).toByte() }
+        val owner = MoneroPq.generateKeyPair()
+        val sender = MoneroPq.generateSigningKeyPair()
+        val attestationKey = MoneroPq.generateAttestationKeyPair()
+
+        val backup = MoneroPqWalletFile.sealSeedBackup(seed, owner, sender, attestationKey)
+        org.junit.jupiter.api.Assertions.assertEquals(0x05, backup[0].toInt() and 0xff)
+        val opened = MoneroPqWalletFile.openSeedBackup(backup, owner, sender, attestationKey.slhdsaPublic)
+        org.junit.jupiter.api.Assertions.assertNotNull(opened)
+        org.junit.jupiter.api.Assertions.assertTrue(opened!!.contentEquals(seed))
+    }
+
+    /** the backup's rejections: a tampered envelope fails the attestation, a tampered
+     *  attestation fails the same way -- the uniform rejection the format promises */
+    @Test
+    fun theSeedBackupRefusesTheTampered() {
+        val seed = ByteArray(MoneroPqWalletFile.SEED_LENGTH) { (it * 5).toByte() }
+        val owner = MoneroPq.generateKeyPair()
+        val sender = MoneroPq.generateSigningKeyPair()
+        val attestationKey = MoneroPq.generateAttestationKeyPair()
+
+        val backup = MoneroPqWalletFile.sealSeedBackup(seed, owner, sender, attestationKey)
+        val tampered = backup.copyOf()
+        tampered[tampered.size / 2] = (tampered[tampered.size / 2] + 1).toByte()
+        org.junit.jupiter.api.Assertions.assertNull(
+            MoneroPqWalletFile.openSeedBackup(tampered, owner, sender, attestationKey.slhdsaPublic))
+
+        val wrongKey = MoneroPq.generateAttestationKeyPair()
+        org.junit.jupiter.api.Assertions.assertNull(
+            MoneroPqWalletFile.openSeedBackup(backup, owner, sender, wrongKey.slhdsaPublic))
     }
 }

@@ -23,10 +23,10 @@ package monero.pq
  * (the monero-project's own format) is not this format; a v1 reader handed this file refuses
  * it on the magic, and this reader handed a v1 file refuses it on the magic the same way.
  *
- * The writer does not exist yet, by the work order's rule: the reader and the migration are
- * written and tested on a fixture wallet first. The fixture's bytes are assembled in the tests
- * from this specification, so the reader is judged against the format and not against a
- * writer that could share its own mistakes.
+ * The writer sits below the reader, its exact inverse through every entry: the reader and
+ * the migration were written and tested on a fixture wallet first, and the writer that
+ * followed is judged by the same reader -- a file it answers is a file the reader above
+ * opens, the round trip the tests hold through all three entries.
  */
 object MoneroPqWalletFile {
 
@@ -171,6 +171,102 @@ object MoneroPqWalletFile {
         if (view.first != payload.size) return null
 
         return MoneroPqWalletContents(seed.second, spend.second, view.second)
+    }
+
+    /**
+     * Writes a wallet file v2 under the first entry: the payload of the three
+     * length-prefixed fields, sealed to the owner's pair, behind the magic and the version
+     * and the registry byte and the length prefix -- the exact inverse of the reader above,
+     * so a file this writer answers is a file that reader opens.
+     */
+    fun writeWalletFileV2(contents: MoneroPqWalletContents, owner: MoneroPq.MoneroPqKeyPair): ByteArray {
+        return writeWalletFileV2Uniform(FIRST_ENTRY, contents) { MoneroPq.encrypt(it, owner) }
+    }
+
+    /**
+     * Writes a wallet file v2 under the second entry: the same payload, sealed and signed,
+     * the sender's keys naming the writer.
+     */
+    fun writeWalletFileV2(contents: MoneroPqWalletContents, owner: MoneroPq.MoneroPqKeyPair, sender: MoneroPq.MoneroPqSigningKeyPair): ByteArray {
+        return writeWalletFileV2Uniform(SECOND_ENTRY, contents) { MoneroPq.sealAuthenticated(it, owner, sender) }
+    }
+
+    /**
+     * Writes a wallet file v2 under the third entry: the triple's combiner carrying the seed.
+     */
+    fun writeWalletFileV2(contents: MoneroPqWalletContents, owner: MoneroPq.MoneroPqTripleKeyPair): ByteArray {
+        return writeWalletFileV2Uniform(THIRD_ENTRY, contents) { MoneroPq.encryptTriple(it, owner) }
+    }
+
+    private fun writeWalletFileV2Uniform(entry: Int, contents: MoneroPqWalletContents, seal: (ByteArray) -> ByteArray): ByteArray {
+        require(contents.seed.size == SEED_LENGTH) { "the seed is the thirty-two bytes the format names" }
+        require(contents.spendSecretKey.size == SECRET_KEY_LENGTH) { "the spend secret key is the thirty-two bytes the format names" }
+        require(contents.viewSecretKey.size == SECRET_KEY_LENGTH) { "the view secret key is the thirty-two bytes the format names" }
+        val payload = java.io.ByteArrayOutputStream()
+        writeField(payload, contents.seed)
+        writeField(payload, contents.spendSecretKey)
+        writeField(payload, contents.viewSecretKey)
+        val envelope = seal(payload.toByteArray())
+        val out = java.io.ByteArrayOutputStream()
+        out.write(MAGIC)
+        out.write(VERSION)
+        out.write(entry)
+        out.write((envelope.size ushr 24) and 0xff)
+        out.write((envelope.size ushr 16) and 0xff)
+        out.write((envelope.size ushr 8) and 0xff)
+        out.write(envelope.size and 0xff)
+        out.write(envelope)
+        return out.toByteArray()
+    }
+
+    /** The version byte of the seed backup, the draft entry the format names. */
+    const val SEED_BACKUP_VERSION: Int = 0x05
+
+    /**
+     * Seals a seed backup: the seed under the second entry's envelope (the authenticated
+     * seal, the sender named), the envelope attested under the signature pair -- the format
+     * `0x05 || the envelope || the attestation over the envelope`, the two variable fields
+     * length-prefixed the way every field in this family is. The envelope hides the seed;
+     * the attestation names the holder and the moment. The caller decides whether the
+     * attestation's public key is the one they meant.
+     */
+    fun sealSeedBackup(seed: ByteArray, owner: MoneroPq.MoneroPqKeyPair, sender: MoneroPq.MoneroPqSigningKeyPair, attestationKey: MoneroPq.MoneroPqAttestationKeyPair): ByteArray {
+        require(seed.size == SEED_LENGTH) { "the seed is the thirty-two bytes the format names" }
+        val envelope = MoneroPq.sealAuthenticated(seed, owner, sender)
+        val signature = MoneroPq.signAttestation(envelope, attestationKey)
+        val out = java.io.ByteArrayOutputStream()
+        out.write(SEED_BACKUP_VERSION)
+        writeField(out, envelope)
+        writeField(out, signature)
+        return out.toByteArray()
+    }
+
+    /**
+     * Opens a seed backup: the attestation verifies under the public key the caller holds,
+     * then the envelope opens to the owner's pair and the sender's. Every failure answers
+     * the one uniform rejection. The caller who wants the attestation's key checked against
+     * their own trust holds both halves of that decision; this reader answers the bytes.
+     */
+    fun openSeedBackup(file: ByteArray, owner: MoneroPq.MoneroPqKeyPair, sender: MoneroPq.MoneroPqSigningKeyPair, attestationPublic: ByteArray): ByteArray? {
+        if (file.size < 1) return null
+        if (file[0].toInt() and 0xff != SEED_BACKUP_VERSION) return null
+        val envelope = readField(file, 1) ?: return null
+        val signature = readField(file, envelope.first) ?: return null
+        if (signature.first != file.size) return null
+        return try {
+            MoneroPq.verifyAttestation(envelope.second, signature.second, attestationPublic)
+            MoneroPq.openAuthenticated(envelope.second, owner, sender)
+        } catch (expected: Exception) {
+            null
+        }
+    }
+
+    private fun writeField(out: java.io.ByteArrayOutputStream, field: ByteArray) {
+        out.write((field.size ushr 24) and 0xff)
+        out.write((field.size ushr 16) and 0xff)
+        out.write((field.size ushr 8) and 0xff)
+        out.write(field.size and 0xff)
+        out.write(field)
     }
 
     /**

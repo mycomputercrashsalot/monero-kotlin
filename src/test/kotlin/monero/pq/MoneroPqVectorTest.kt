@@ -126,7 +126,7 @@ class MoneroPqVectorTest {
 
 
     /**
-     * The corpus attestation: the fourth entry's own signature carries the integrity of the
+     * The corpus attestation: the attestation pair's own signature carries the integrity of the
      * vector corpus the runner reads. The test rebuilds the manifest from the resources --
      * every .json file under pq/vectors, sorted, the count and each path and digest in order --
      * and the digest it derives must be the digest the attestation signed, and the signature
@@ -397,17 +397,52 @@ class MoneroPqVectorTest {
         val negative = vectors.filter { it.failureMode == "uniform-rejection" }
         check(negative.isNotEmpty()) { "the resources hold no negative vectors" }
         for (vector in negative) {
-            val recipient = MoneroPq.MoneroPqKeyPair(
-                java.security.KeyFactory.getInstance("XDH")
-                    .generatePublic(java.security.spec.X509EncodedKeySpec(hex(vector.input.getValue("x25519PublicKey")))),
-                java.security.KeyFactory.getInstance("XDH")
-                    .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(hex(vector.input.getValue("x25519PrivateKey")))),
-                MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_768, hex(vector.input.getValue("mlkemPublicKey"))),
-                MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, hex(vector.input.getValue("mlkemPrivateKey"))))
+            // the dispatch on the algorithm: the newer entries' negatives open through their
+            // own readers, so the failure the vector names is the failure the walker checks
+            val envelope = hex(vector.input.getValue("envelope"))
+            val aad = vector.input.getValue("aad").toByteArray(Charsets.US_ASCII)
             var failed = false
             try {
-                MoneroPq.decrypt(hex(vector.input.getValue("envelope")), recipient,
-                    vector.input.getValue("aad").toByteArray(Charsets.US_ASCII))
+                when (vector.algorithm) {
+                    "triple-x25519-mlkem768-mlkem1024-aes256gcm" -> {
+                        val owner = MoneroPq.MoneroPqTripleKeyPair(
+                            java.security.KeyFactory.getInstance("XDH")
+                                .generatePublic(java.security.spec.X509EncodedKeySpec(hex(vector.input.getValue("x25519PublicKey")))),
+                            java.security.KeyFactory.getInstance("XDH")
+                                .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(hex(vector.input.getValue("x25519PrivateKey")))),
+                            MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_768, hex(vector.input.getValue("mlkem768PublicKey"))),
+                            MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, hex(vector.input.getValue("mlkem768PrivateKey"))),
+                            MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_1024, hex(vector.input.getValue("mlkem1024PublicKey"))),
+                            MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_1024, hex(vector.input.getValue("mlkem1024PrivateKey"))))
+                        MoneroPq.decryptTriple(envelope, owner, aad)
+                    }
+                    "quad-x25519-mlkem768-mlkem1024-hqc128-aes256gcm" -> {
+                        val owner = MoneroPq.MoneroPqQuadKeyPair(
+                            java.security.KeyFactory.getInstance("XDH")
+                                .generatePublic(java.security.spec.X509EncodedKeySpec(hex(vector.input.getValue("x25519PublicKey")))),
+                            java.security.KeyFactory.getInstance("XDH")
+                                .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(hex(vector.input.getValue("x25519PrivateKey")))),
+                            MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_768, hex(vector.input.getValue("mlkem768PublicKey"))),
+                            MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, hex(vector.input.getValue("mlkem768PrivateKey"))),
+                            MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_1024, hex(vector.input.getValue("mlkem1024PublicKey"))),
+                            MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_1024, hex(vector.input.getValue("mlkem1024PrivateKey"))),
+                            org.bouncycastle.pqc.crypto.hqc.HQCPublicKeyParameters(
+                                org.bouncycastle.pqc.crypto.hqc.HQCParameters.hqc128, hex(vector.input.getValue("hqcPublicKey"))),
+                            org.bouncycastle.pqc.crypto.hqc.HQCPrivateKeyParameters(
+                                org.bouncycastle.pqc.crypto.hqc.HQCParameters.hqc128, hex(vector.input.getValue("hqcPrivateKey"))))
+                        MoneroPq.decryptQuad(envelope, owner, aad)
+                    }
+                    else -> {
+                        val recipient = MoneroPq.MoneroPqKeyPair(
+                            java.security.KeyFactory.getInstance("XDH")
+                                .generatePublic(java.security.spec.X509EncodedKeySpec(hex(vector.input.getValue("x25519PublicKey")))),
+                            java.security.KeyFactory.getInstance("XDH")
+                                .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(hex(vector.input.getValue("x25519PrivateKey")))),
+                            MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_768, hex(vector.input.getValue("mlkemPublicKey"))),
+                            MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, hex(vector.input.getValue("mlkemPrivateKey"))))
+                        MoneroPq.decrypt(envelope, recipient, aad)
+                    }
+                }
             } catch (t: Throwable) {
                 failed = true
             }

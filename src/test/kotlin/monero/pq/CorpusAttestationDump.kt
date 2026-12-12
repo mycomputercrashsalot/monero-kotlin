@@ -6,7 +6,7 @@ import java.io.File
 import java.security.MessageDigest
 
 /**
- * Attests the conformance corpus with the fourth entry's own signature: the manifest of every
+ * Attests the conformance corpus with the attestation pair's own signature: the manifest of every
  * vector file under the corpus directory, hashed in order, signed under a fresh SLH-DSA key.
  * The private half never leaves this run; the attestation carries the public half, the
  * signature, and the manifest digest, and the runner recomputes the digest and verifies.
@@ -57,7 +57,7 @@ class CorpusAttestationDump {
         File(attestOut).writeText("""
 {
   "algorithm": "slh-dsa-sha2-128s",
-  "what": "the attestation of the conformance corpus by the program's own fourth entry",
+  "what": "the attestation of the conformance corpus by the program's own attestation pair",
   "manifest": {
     "entries": ${files.size},
     "digest": "${hex(manifestDigest)}"
@@ -67,7 +67,7 @@ class CorpusAttestationDump {
   "provenance": {
     "key": "a fresh attestation pair for this corpus state; the private half of the run never persists, so the next corpus release attests under a new key",
     "manifestRule": "every .json file under the corpus directory other than the attestation itself, sorted by the UTF-8 bytes of the path, then the entry count and each path and digest in order, prefixed by the domain string MoneroPq-conformance-corpus-manifest-v1 before the hashing",
-    "note": "the program eats its own cooking: the fourth entry's signature is what carries the corpus's integrity"
+    "note": "the program eats its own cooking: the attestation pair's signature is what carries the corpus's integrity"
   },
   "entries": [
 $entries

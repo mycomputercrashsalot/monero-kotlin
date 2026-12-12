@@ -132,7 +132,7 @@ class MoneroPqRegistryCompatFixtureDump {
         // and private from the ONE generation, never two
         val random = seeded(seedHex)
         val x25519Pair = java.security.KeyPairGenerator.getInstance("XDH").apply {
-            initialize(java.security.spec.NamedParameterSpec.X25519)
+            initialize(java.security.spec.NamedParameterSpec.X25519, random)
         }.genKeyPair()
         val mlkemPair = mlkemPair("768", random)
         return MoneroPq.MoneroPqKeyPair(
@@ -144,7 +144,7 @@ class MoneroPqRegistryCompatFixtureDump {
     private fun fixedTripleKeyPair(seedHex: String): MoneroPq.MoneroPqTripleKeyPair {
         val random = seeded(seedHex)
         val x25519Pair = java.security.KeyPairGenerator.getInstance("XDH").apply {
-            initialize(java.security.spec.NamedParameterSpec.X25519)
+            initialize(java.security.spec.NamedParameterSpec.X25519, random)
         }.genKeyPair()
         val mlkem768Pair = mlkemPair("768", random)
         val mlkem1024Pair = mlkemPair("1024", random)
@@ -169,7 +169,10 @@ class MoneroPqRegistryCompatFixtureDump {
         val seed = ByteArray(seedHex.length / 2) {
             seedHex.substring(it * 2, it * 2 + 2).toInt(16).toByte()
         }
-        val random = java.security.SecureRandom()
+        // the explicit prng, not the platform's native source: setSeed only supplements
+        // there, so the fixtures' keys rotated on every re-dump -- the auditor's finding.
+        // this instance's seed wholly controls its stream, which a test vector wants
+        val random = java.security.SecureRandom.getInstance("SHA1PRNG")
         random.setSeed(seed)
         return random
     }

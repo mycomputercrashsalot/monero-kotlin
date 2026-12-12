@@ -69,6 +69,9 @@ class QuadRedTeamAttackTest {
         generator.generateBytes(wrongKey, 0, 32)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(wrongKey, "AES"), GCMParameterSpec(128, nonce))
+        // the version byte joins the authentication (phase 0.1): the attack rebuilds the
+        // current binding, the quad's selector first
+        cipher.updateAAD(byteArrayOf(0x06))
         cipher.updateAAD(aad)
         cipher.updateAAD(x25519PublicBytes)
         cipher.updateAAD(ct768)

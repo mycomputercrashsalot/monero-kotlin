@@ -5,7 +5,7 @@ import kotlin.test.assertTrue
 import org.junit.jupiter.api.Tag
 
 /**
- * The timing receipt of the fourth entry, as an executable: the numbers the threat model's
+ * The timing receipt of the attestation pair, as an executable: the numbers the threat model's
  * table carries come from this test, measured on the machine that runs it, warmed, with the
  * rounds and the mean and the deviation printed. The receipt is honest about its own
  * conditions: the JVM's warmup, the machine's load, and the toolchain all shape it, and the
@@ -52,7 +52,7 @@ class MoneroPqAttestationTimingTest {
         }
 
         // the receipt, printed for the XML and the runner's log
-        println("the fourth entry's timing receipt, $rounds rounds, a 48-byte message, warmed, this machine:")
+        println("the attestation pair's timing receipt, $rounds rounds, a 48-byte message, warmed, this machine:")
         println("  keygen  %8.1f ms".format(mean(keygenTimes) / 1e6))
         println("  sign    %8.1f ms (sd %5.1f)".format(mean(signTimes) / 1e6, sd(signTimes) / 1e6))
         println("  verify  %8.1f ms (sd %5.1f)".format(mean(verifyTimes) / 1e6, sd(verifyTimes) / 1e6))

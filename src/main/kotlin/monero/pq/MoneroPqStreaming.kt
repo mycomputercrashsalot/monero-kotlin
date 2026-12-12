@@ -259,7 +259,13 @@ object MoneroPqStreaming {
     /** The chain's associated data: the header's digest, the index, the count, the caller's
      * binding -- so a chunk removed, reordered, or replayed from another stream fails. */
     private fun buildChainAad(headerDigest: ByteArray, index: Long, chunkCount: Long, aad: ByteArray): ByteArray {
+        // the aad's length rides first: the same discipline the suite list and the multi-recipient
+        // wrap hold, so the variable aad cannot bleed into the fixed fields that follow it
         val out = java.io.ByteArrayOutputStream()
+        out.write(aad.size ushr 24)
+        out.write(aad.size ushr 16)
+        out.write(aad.size ushr 8)
+        out.write(aad.size)
         out.write(aad)
         out.write(headerDigest)
         writeLong(out, index)

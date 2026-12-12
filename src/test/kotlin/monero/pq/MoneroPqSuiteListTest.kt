@@ -2,6 +2,7 @@ package monero.pq
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlin.test.assertFailsWith
 import java.security.GeneralSecurityException
 
@@ -141,5 +142,52 @@ class MoneroPqSuiteListTest {
     @Test
     fun theUnknownVersionRefusesToBuild() {
         assertFailsWith<IllegalArgumentException> { MoneroPq.suiteListOf(9) }
+    }
+
+    /** the combiner sessions join the negotiation, phase 2.3: the triple's seal under the
+     *  list that holds it, the refusal when the list drops it, and the splice of one
+     *  session's envelope into another -- the downgrade protection extended */
+    @Test
+    fun theTripleSessionNegotiates() {
+        val owner = MoneroPq.generateTripleKeyPair()
+        val suites = MoneroPq.suiteListOf(1, 3)
+        val sealed = MoneroPq.encryptTripleWithSuites(payload, owner, suites, aad)
+        val opened = MoneroPq.decryptTripleWithSuites(sealed, owner, suites, aad)
+        assertTrue(opened.contentEquals(payload), "the round trip")
+
+        // the list that drops the third version refuses the triple's seal
+        val shrunk = MoneroPq.suiteListOf(1)
+        val refused = kotlin.runCatching { MoneroPq.encryptTripleWithSuites(payload, owner, shrunk, aad) }
+        assertTrue(refused.isFailure, "a [1]-only session refuses the triple's seal")
+
+        // the splice: the [1,3] session's envelope does not open in a [1,3,6] session
+        val wider = MoneroPq.suiteListOf(1, 3, 6)
+        val spliced = kotlin.runCatching { MoneroPq.decryptTripleWithSuites(sealed, owner, wider, aad) }
+        assertTrue(spliced.isFailure, "the wider session refuses the narrower session's envelope")
+    }
+
+    /** the quad's session: the entry the downgrade protection most exists to protect */
+    @Test
+    fun theQuadSessionNegotiates() {
+        val owner = MoneroPq.generateQuadKeyPair()
+        val suites = MoneroPq.suiteListOf(1, 6)
+        val sealed = MoneroPq.encryptQuadWithSuites(payload, owner, suites, aad)
+        val opened = MoneroPq.decryptQuadWithSuites(sealed, owner, suites, aad)
+        assertTrue(opened.contentEquals(payload), "the round trip")
+
+        // the list that drops the sixth version refuses the quad's seal
+        val shrunk = MoneroPq.suiteListOf(1)
+        val refused = kotlin.runCatching { MoneroPq.encryptQuadWithSuites(payload, owner, shrunk, aad) }
+        assertTrue(refused.isFailure, "a [1]-only session refuses the quad's seal")
+
+        // the floor holds: a session that drops the first version refuses every seal
+        val noFloor = MoneroPq.suiteListOf(6)
+        val floorRefused = kotlin.runCatching { MoneroPq.encryptQuadWithSuites(payload, owner, noFloor, aad) }
+        assertTrue(floorRefused.isFailure, "a session without the first version refuses the quad's seal too")
+
+        // the downgrade: the [1,6] session's envelope does not open in a [1,3,6] session
+        val wider = MoneroPq.suiteListOf(1, 3, 6)
+        val spliced = kotlin.runCatching { MoneroPq.decryptQuadWithSuites(sealed, owner, wider, aad) }
+        assertTrue(spliced.isFailure, "the wider session refuses the narrower session's quad")
     }
 }

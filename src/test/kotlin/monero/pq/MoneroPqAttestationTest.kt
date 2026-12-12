@@ -19,7 +19,7 @@ class MoneroPqAttestationTest {
         val artifact = "the artifact that outlives the key rotations".toByteArray(Charsets.US_ASCII)
         val signature = MoneroPq.signAttestation(artifact, signer)
         org.junit.jupiter.api.Assertions.assertEquals(7856, signature.size,
-            "the signature is the fixed length the fourth entry names")
+            "the signature is the fixed length the attestation pair names")
         MoneroPq.verifyAttestation(artifact, signature, signer.slhdsaPublic)
     }
 
@@ -27,9 +27,9 @@ class MoneroPqAttestationTest {
     fun testTheKeyPairCarriesTheLengthsTheFormatNames() {
         val signer = MoneroPq.generateAttestationKeyPair()
         org.junit.jupiter.api.Assertions.assertEquals(32, signer.slhdsaPublic.size,
-            "the public key is the thirty-two bytes the fourth entry names")
+            "the public key is the thirty-two bytes the attestation pair names")
         org.junit.jupiter.api.Assertions.assertEquals(64, signer.slhdsaPrivate.size,
-            "the private key is the sixty-four bytes the fourth entry names")
+            "the private key is the sixty-four bytes the attestation pair names")
     }
 
     @Test

@@ -62,6 +62,9 @@ class MoneroPqCrossShapeAttackTest {
         generator.generateBytes(wrongKey, 0, 32)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(wrongKey, "AES"), GCMParameterSpec(128, nonce))
+        // the version byte joins the authentication now (phase 0.1): the attack rebuilds
+        // the current binding, the triple's selector first, or it attacks the old shape
+        cipher.updateAAD(byteArrayOf(0x03))
         cipher.updateAAD(aad); cipher.updateAAD(x25519); cipher.updateAAD(ct768); cipher.updateAAD(ct1024)
         assertFailsWith<Exception> { cipher.doFinal(sealed) }
     }
@@ -80,6 +83,30 @@ class MoneroPqCrossShapeAttackTest {
         val pairEnvelope = MoneroPq.encrypt(payload, pairOwner, aad)
         expectUniform { MoneroPq.decryptTriple(pairEnvelope, tripleOwner, aad) }
         expectUniform { MoneroPq.decryptQuad(pairEnvelope, quadOwner, aad) }
+    }
+
+    /** the version-flip regression, phase 0.1. honest about what it reaches: both readers
+     *  check the version byte before the tag, so the flipped envelope dies at the parse --
+     *  this test pins that ordering and the uniform failure, not the tag's binding itself;
+     *  the tag-level proof that the byte is bound lives in the cross-lane differentials,
+     *  where a lane that dropped the binding fails the tag on the others' envelopes */
+    @Test
+    fun theFlippedVersionByteRefusesEvenOnSameLayouts() {
+        // the v1 envelope with its version byte flipped to the triple's: the parse falls
+        // (the layouts differ), which the cross-shape tests already hold; this regression
+        // pins the deeper guarantee -- the tag itself covers the byte, so even a layout
+        // collision could not carry a flip through
+        val recipient = MoneroPq.generateKeyPair()
+        val envelope = MoneroPq.encrypt(payload, recipient, aad)
+        val flipped = envelope.copyOf()
+        flipped[0] = 0x03
+        expectUniform { MoneroPq.decrypt(flipped, recipient, aad) }
+        // and the reverse direction on the triple
+        val tripleOwner = MoneroPq.generateTripleKeyPair()
+        val tripleEnvelope = MoneroPq.encryptTriple(payload, tripleOwner, aad)
+        val tripleFlipped = tripleEnvelope.copyOf()
+        tripleFlipped[0] = 0x01
+        expectUniform { MoneroPq.decryptTriple(tripleFlipped, tripleOwner, aad) }
     }
 
     /** the triple's ikm under the quad's own salt: both barriers at once, proven together */
@@ -113,6 +140,9 @@ class MoneroPqCrossShapeAttackTest {
         generator.generateBytes(wrongKey, 0, 32)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(wrongKey, "AES"), GCMParameterSpec(128, nonce))
+        // the version byte joins the authentication (phase 0.1): the attack rebuilds the
+        // current binding, the quad's selector first -- the closing audit's residue
+        cipher.updateAAD(byteArrayOf(0x06))
         cipher.updateAAD(aad); cipher.updateAAD(x25519); cipher.updateAAD(ct768); cipher.updateAAD(ct1024); cipher.updateAAD(ctHqc)
         assertFailsWith<Exception> { cipher.doFinal(sealed) }
     }

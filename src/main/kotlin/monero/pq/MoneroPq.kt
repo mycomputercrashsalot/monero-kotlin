@@ -135,6 +135,9 @@ object MoneroPq {
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
         val x25519PublicBytes = ephemeralPair.public.encoded
         val mlkemCiphertext = encapsulation.encapsulation
+        // the version byte joins the authentication: the registry binds its own selector
+        // into every core envelope's tag, the consistency the deep review's phase 0.1 asks
+        cipher.updateAAD(byteArrayOf(VERSION.toByte()))
         cipher.updateAAD(aad)
         cipher.updateAAD(x25519PublicBytes)
         cipher.updateAAD(mlkemCiphertext)
@@ -240,6 +243,7 @@ object MoneroPq {
             try {
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
+                cipher.updateAAD(byteArrayOf(VERSION.toByte()))
                 cipher.updateAAD(aad)
                 cipher.updateAAD(x25519PublicBytes)
                 cipher.updateAAD(mlkemCiphertext)
@@ -553,6 +557,7 @@ object MoneroPq {
         val x25519PublicBytes = ephemeralPair.public.encoded
         val ciphertext768 = encapsulation768.encapsulation
         val ciphertext1024 = encapsulation1024.encapsulation
+        cipher.updateAAD(byteArrayOf(TRIPLE_VERSION.toByte()))
         cipher.updateAAD(aad)
         cipher.updateAAD(x25519PublicBytes)
         cipher.updateAAD(ciphertext768)
@@ -624,6 +629,7 @@ object MoneroPq {
                     try {
                         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
+                        cipher.updateAAD(byteArrayOf(TRIPLE_VERSION.toByte()))
                         cipher.updateAAD(aad)
                         cipher.updateAAD(x25519PublicBytes)
                         cipher.updateAAD(ciphertext768)
@@ -755,6 +761,7 @@ object MoneroPq {
         val ciphertext768 = encapsulation768.encapsulation
         val ciphertext1024 = encapsulation1024.encapsulation
         val hqcCiphertext = hqcEncapsulation.encapsulation
+        cipher.updateAAD(byteArrayOf(QUAD_VERSION.toByte()))
         cipher.updateAAD(aad)
         cipher.updateAAD(x25519PublicBytes)
         cipher.updateAAD(ciphertext768)
@@ -826,6 +833,7 @@ object MoneroPq {
             sessionKey = deriveQuadSessionKey(pqSecret768, pqSecret1024, hqcSecret, classicalSecret, aad)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
+            cipher.updateAAD(byteArrayOf(QUAD_VERSION.toByte()))
             cipher.updateAAD(aad)
             cipher.updateAAD(x25519PublicBytes)
             cipher.updateAAD(ciphertext768)
@@ -924,6 +932,51 @@ object MoneroPq {
         return encrypt(plaintext, recipient, suitesBinding(suites, aad))
     }
 
+    /**
+     * Seals the plaintext with the third entry's shape inside a negotiated session: the list
+     * must hold both the first version (the registry's floor, the entry every session falls
+     * back to) and the third (the shape this seal writes), and the binding pours the list's
+     * canonical bytes into the aad -- the same downgrade protection the first entry's
+     * session holds, extended to the combiner shapes the review asked for.
+     */
+    fun encryptTripleWithSuites(plaintext: ByteArray, recipient: MoneroPqTripleKeyPair, suites: MoneroPqSuiteList, aad: ByteArray = ByteArray(0)): ByteArray {
+        require(VERSION in suites.versions()) { "the suite list holds the first entry's version, the floor every session keeps" }
+        require(TRIPLE_VERSION in suites.versions()) { "the suite list holds the third entry's version, which this seal writes" }
+        return encryptTriple(plaintext, recipient, suitesBinding(suites, aad))
+    }
+
+    /**
+     * Opens an envelope the third entry's session sealed.
+     */
+    fun decryptTripleWithSuites(envelope: ByteArray, recipient: MoneroPqTripleKeyPair, suites: MoneroPqSuiteList, aad: ByteArray = ByteArray(0)): ByteArray {
+        // the same discipline the seal holds: the session's list names the entry it opens,
+        // and the refusal answers here rather than leaving the tag to catch it alone
+        require(VERSION in suites.versions()) { "the suite list holds the first entry's version, the floor every session keeps" }
+        require(TRIPLE_VERSION in suites.versions()) { "the suite list holds the third entry's version, which this open reads" }
+        return decryptTriple(envelope, recipient, suitesBinding(suites, aad))
+    }
+
+    /**
+     * Seals the plaintext with the quad's shape inside a negotiated session: the list must
+     * hold the first version (the floor) and the sixth (the combiner this seal writes), the
+     * binding the same length-prefixed discipline -- the downgrade protection now covers the
+     * entry it most exists to protect.
+     */
+    fun encryptQuadWithSuites(plaintext: ByteArray, recipient: MoneroPqQuadKeyPair, suites: MoneroPqSuiteList, aad: ByteArray = ByteArray(0)): ByteArray {
+        require(VERSION in suites.versions()) { "the suite list holds the first entry's version, the floor every session keeps" }
+        require(QUAD_VERSION in suites.versions()) { "the suite list holds the sixth entry's version, which this seal writes" }
+        return encryptQuad(plaintext, recipient, suitesBinding(suites, aad))
+    }
+
+    /**
+     * Opens an envelope the quad's session sealed.
+     */
+    fun decryptQuadWithSuites(envelope: ByteArray, recipient: MoneroPqQuadKeyPair, suites: MoneroPqSuiteList, aad: ByteArray = ByteArray(0)): ByteArray {
+        require(VERSION in suites.versions()) { "the suite list holds the first entry's version, the floor every session keeps" }
+        require(QUAD_VERSION in suites.versions()) { "the suite list holds the sixth entry's version, which this open reads" }
+        return decryptQuad(envelope, recipient, suitesBinding(suites, aad))
+    }
+
     /** The session's binding: the four-byte length of the aad, the aad, then the list. */
     private fun suitesBinding(suites: MoneroPqSuiteList, aad: ByteArray): ByteArray {
         val out = java.io.ByteArrayOutputStream()
@@ -976,7 +1029,7 @@ object MoneroPq {
     private const val SLHDSA_SIGNATURE_LENGTH: Int = 7856
 
     /**
-     * Generates an attestation pair whose signature every implementation of the fourth entry
+     * Generates an attestation pair whose signature every implementation of the attestation pair
      * accepts. The pair is for the artifacts that outlive key rotations: a corpus, a release,
      * a long-life policy statement.
      */
@@ -998,7 +1051,7 @@ object MoneroPq {
      */
     fun signAttestation(artifact: ByteArray, signer: MoneroPqAttestationKeyPair): ByteArray {
         require(signer.slhdsaPrivate.size == SLHDSA_PRIVATE_LENGTH) {
-            "the SLH-DSA private key is not the 64 bytes the fourth entry names"
+            "the SLH-DSA private key is not the 64 bytes the attestation pair names"
         }
         return org.bouncycastle.pqc.crypto.slhdsa.SLHDSASigner().run {
             init(true, org.bouncycastle.pqc.crypto.slhdsa.SLHDSAPrivateKeyParameters(
@@ -1227,7 +1280,16 @@ object MoneroPq {
      * another's changes who opens at which position without detection, which the wave-6
      * red team demonstrated. */
     private fun buildMultiRecipientAad(count: Int, aad: ByteArray, position: Int? = null): ByteArray {
+        // the aad's length rides first: the one discipline the suite list's fix taught, so no
+        // caller's aad can masquerade as the count or the position by its byte shape. the
+        // version byte rides before it: this entry's selector reaches the tag like every
+        // core entry's does, the red team's phase 0.1 finding closed
         val out = java.io.ByteArrayOutputStream()
+        out.write(MULTI_RECIPIENT_VERSION)
+        out.write(aad.size ushr 24)
+        out.write(aad.size ushr 16)
+        out.write(aad.size ushr 8)
+        out.write(aad.size)
         out.write(aad)
         out.write(count ushr 8)
         out.write(count)

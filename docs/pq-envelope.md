@@ -47,7 +47,11 @@ discipline; its envelope is byte for byte the same one this library writes.
 
 The envelope is the version byte, then four fields, each behind a four-byte big-endian length:
 the X.509 encoding of the ephemeral X25519 public key, the ML-KEM-768 ciphertext of 1088 bytes,
-the GCM nonce of 12 bytes, and the sealed payload with its 16-byte tag appended. The derivation's
+the GCM nonce of 12 bytes, and the sealed payload with its 16-byte tag appended. The GCM's
+authenticated data binds, in order, the version byte, the caller's aad, the ephemeral public
+key, and the PQ ciphertext (or ciphertexts) — the version byte joined in the deep review's
+phase 0.1, so the registry's selector is authenticated in every core envelope's tag and not
+only in the authenticated entry's transcript. The derivation's
 salt is `MoneroPq-Hybrid-Envelope-v1`, its info the associated data the caller names, its input
 the concatenation of the ML-KEM shared secret and the X25519 shared secret, in that order. A
 reader that changes any of this breaks the differential fixtures of both implementations, which
@@ -86,10 +90,11 @@ Toffoli gates by the standard estimates, an engineering obstacle today, not a ph
 session key's secrecy reduces to the Module-LWE hardness of ML-KEM-768 (quantum core-SVP around
 2^165, the NIST category 3 that AES-192 equivalence names) plus the PRF security of
 HKDF-SHA256, which Grover and the collision algorithms leave whole. Symmetrically, given any
-future weakness in ML-KEM, secrecy reduces to the X25519 discrete log. The ML-KEM ciphertext and
-the ephemeral public key sit in both the authenticated data and the derivation, so the
-post-quantum half cannot be silently stripped from a sealed envelope: whoever removes it must
-re-seal, which needs the session key, which needs both halves.
+future weakness in ML-KEM, secrecy reduces to the X25519 discrete log. The version byte, the ML-KEM ciphertext, and
+the ephemeral public key sit in the authenticated data (in that order, after the caller's aad),
+and the two halves sit in the derivation, so the post-quantum half cannot be silently stripped
+from a sealed envelope and the registry's selector cannot be flipped: whoever removes either
+must re-seal, which needs the session key, which needs both halves.
 
 What it does not guarantee, said plainly:
 
@@ -180,8 +185,12 @@ The costs, measured and named:
   the first entry (X25519 + ML-KEM-768): seal 200.4 µs (sd 35.5), open 222.4 µs (sd 44.1);
   the third entry (X25519 + 768 + 1024): seal 410.8 µs (sd 78.6), open 457.7 µs (sd 69.6);
   the ratios: seal 2.05x, open 2.06x. The kotlin implementation's own table, the BouncyCastle
-  route, measures the ratios lower -- a third again to seal, three fifths to open -- because the
-  JVM's jit amortizes the second lattice differently; the c numbers are the abi's contract.
+  route, is executable now (`MoneroPqTimingReceiptTest`, the same machine, twenty rounds, the
+  same 1024-byte payload): the first entry seals at 0.22 ms (sd 0.02) and opens at 0.17 ms,
+  the third at 0.32/0.36 ms, the quad at 2.94/4.01 ms -- the hqc leg costing what the fourth
+  family costs -- and the 256-recipient seal at 43.91 ms with the single-position open at
+  0.25 ms. The JVM's jit amortizes the second lattice differently; the c numbers are the
+  abi's contract, and the kotlin receipt's ratios hold on the machine that ran them.
 - **the memory receipt** -- the resident delta of a hundred seal/open pairs per entry is zero
   bytes for both: the envelope allocates, uses, wipes, and frees without growth, which is the
   leak discipline the wipes and the guards promise, measured.
@@ -191,7 +200,7 @@ TLS world's default and the two-lattice ceiling costs twice the seal on this mac
 that must outlive every assumption pays it; the transport message that re-keys every session
 does not.
 
-## The long-life attestations: the fourth registry entry
+## The long-life attestations: the signature pair beside the versioned entries
 
 The SLH-DSA-SHA2-128s attestation is not an envelope. It is a signature that stands alone, for
 the artifacts that outlive key rotations: a corpus release, a policy statement, a seed backup's
@@ -247,7 +256,7 @@ payload. The KAT and timing suites hold the deep classes within two percent of e
 and that is the promise the registry makes: the uniform failure is about the *cause* being
 indistinguishable, and the honest reader of this doc knows the time still carries the class.
 
-### The corpus of the fourth entry itself
+### The corpus of the attestation pair itself
 
 The attestation corpus is generated, not official: twenty entries whose keygen entropy and
 messages derive from the entry's index through SHA-256, replayed through Bouncy Castle's
@@ -264,9 +273,9 @@ implementation (the C or liboqs route) is the follow-up that closes it.
 ### The seed backup shape (the draft)
 
 The seed under the hybrid envelope, the backup attested under SLH-DSA: the format is
-`0x05 || the second entry's envelope || the fourth entry's attestation over the envelope`,
+`0x05 || the second entry's envelope || the attestation pair's signature over the envelope`,
 where the envelope hides the seed and the attestation names the holder and the moment. The
-migration from today's backups: the v1 reader refuses the 0x04 version with the one uniform
+migration from today's backups: the v1 reader refuses the 0x05 version with the one uniform
 error; the v2 reader opens the envelope, verifies the attestation, and hands the caller the
 seed plus the attestation's public key -- the caller decides whether that key is the one they
 expected. The implementation waits for the surface wave; the format is written here so the
@@ -288,16 +297,10 @@ file as the reason. The v1 wallet file (the monero-project's own format) is not 
 a v1 reader handed this file refuses it on the magic, and this reader handed a v1 file
 refuses it on the magic the same way.
 
-**The writer does not exist yet, by rule**: the reader and the migration are written and
-tested on a fixture wallet first, so the reader is judged against the format's specification
-and not against a writer that could share its own mistakes. The migration path from v1: the
-v1 wallet file's seed and keys are read by the existing wallet code, sealed into the v2
-format under the owner's registry entry of choice, and the v1 file retired; the reader that
-must open both reads the magic and dispatches. The fixture tests hold the rejections the wave
-named: the version boundary, the wrong magic, the unknown registry byte, the entry-file
-mismatch, the tampered envelope, the wrong owner, the truncation battery, the payload
-discipline, and the adversarial length prefixes; the wave-4 red team's probes covered the
-shapes beyond these, and the ones they broke are fixed and pinned.
+**The writer exists, the reader's exact inverse**: the reader and the migration were
+written and tested on a fixture wallet first, and the writer that followed is judged by
+the same reader -- a file it answers is a file the reader opens, the round trip the tests
+hold through all three entries.
 
 ### The payment request
 
@@ -309,7 +312,7 @@ request whose moment has passed answers the one uniform rejection, not a warning
 request cannot be paid by a reader that trusts this object. The clock is the caller's, so the
 tests hold their own clock and the production caller holds the system's.
 
-### The lws channel (the spec draft, the implementation behind a flag to come)
+### The lws channel (the spec, the implementation behind a flag)
 
 The application-layer hybrid between the wallet and the lws server. The threat: the transport
 is TLS today, which is fine until the harvest-now recordings of today's sessions meet the
@@ -402,9 +405,10 @@ and crafts a v1 envelope with the matching parts cannot forge the GCM tag withou
 and the tag is the barrier -- but the barrier is the tag's authenticity, not a separation of
 the shapes' keys. The third entry's derivation differs by construction (its 96-byte
 triple-secret IKM cannot equal a 64-byte v1 IKM as an HMAC input). The per-shape derivation
-domains -- a shape tag in the salt or the info, so v1 and v4 stop sharing a KDF -- are the
-wave-11 hardening, recorded here because the broad crypto red team found the sharing and
-the format migration that closes it must not break the pinned differentials quietly.
+domains -- a shape tag in the salt or the info, so v1 and v4 stop sharing a KDF -- were the
+wave-11 consideration, and the wave's decision record below keeps the shared salt for the
+shapes that already shipped: the barrier is the proven tag and the length-separated IKM, not
+a migrated domain, and the discipline applies forward only, as the quad's own salt began.
 
 **What this statement covers and what it does not.** The lemma covers the combiner and the
 derivation only, against a *passive* adversary: the recorded envelope, the public keys, and
@@ -450,8 +454,9 @@ keys. The wrap key is unique per recipient per envelope for an *honest* sender (
 secret every seal), so the fixed wrap nonce's uniqueness holds by construction, not by
 counting -- the honest-sender scope the broad crypto red team asked to have named. A sender
 whose randomness repeats can produce two wraps under one key and one nonce, and nothing in
-the format detects it; the mitigation is the sender's own randomness discipline, and the
-per-shape derivation domains of the wave-11 hardening narrow the blast radius further. (A
+the format detects it; the mitigation is the sender's own randomness discipline; the per-shape
+domains would narrow the blast radius further, and the wave-11 decision record keeps the
+shared salt for this shipped shape -- the forward discipline, not a migration. (A
 wrap spliced between envelopes opens at its own GCM layer only when the associated data
 matches; it is the payload seal that fails, and the phrase "does not open" means the whole
 open fails.)
@@ -611,9 +616,16 @@ folds hold the shapes apart, and `MoneroPqCrossShapeAttackTest` attacks all thre
 3. **The GCM tag binds the whole envelope**: the AAD covers every public field in the
    shape's own order.
 
-Migrating the shipped shapes to per-shape salts would break every pinned differential in
-the corpus for a barrier the tests prove already holds; the discipline applies forward
-(every new entry takes its own domain, as the quad did) and the old shapes keep theirs.
+**The decision is permanent, not deferred.** The shipped shapes (the first, the third,
+and the fourth entries) keep the shared salt for the registry's life: migrating them would
+break every pinned differential in the corpus for a barrier the tests prove already holds,
+and before the registry freezes is exactly when that trade reads worst -- the freeze would
+pin the churn, not the gain. The question this section records as closed: no versioned
+migration of the shipped shapes' derivation domains will land. The discipline applies
+forward only -- every new entry takes its own domain from its first seal, as the quad's
+own salt began -- and if the barrier's proof ever breaks (the wave-12 watch names the
+evidence bar), the response is a new entry under a new domain, never a migration of the
+shipped ones.
 
 ## The wave-12 trigger watch (written before anything triggers it)
 

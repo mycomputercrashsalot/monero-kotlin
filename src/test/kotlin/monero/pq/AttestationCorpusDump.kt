@@ -7,7 +7,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 
 /**
- * Generates the fixed-seed corpus of the fourth registry entry: twenty attestation vectors
+ * Generates the fixed-seed corpus of the attestation pair: twenty attestation vectors
  * whose keygen entropy and messages are derived deterministically from the entry's index, so
  * any implementation of the FIPS 205 keygen replays the same key pair from the same entropy.
  * The provenance names this corpus for what it is: the fixed-seed corpus generated through the
@@ -74,7 +74,7 @@ class AttestationCorpusDump {
   },
   "failureMode": null,
   "provenance": {
-    "source": "the fixed-seed corpus of the fourth registry entry",
+    "source": "the fixed-seed corpus of the attestation pair",
     "suite": "MoneroPq-attestation-corpus",
     "entry": "count-$index",
     "keygenEntropy": "${hex(keygenEntropy.copyOf(1024))}",
