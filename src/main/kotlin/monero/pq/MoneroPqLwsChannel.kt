@@ -26,7 +26,7 @@ object MoneroPqLwsChannel {
     /** The feature flag: the channel's client side is experimental until the server
      * proposal lands upstream. Every entry point refuses while this is false. */
     @JvmField
-    var enabled: Boolean = false
+    @Volatile var enabled: Boolean = false
 
     /** The channel's salt domain, so no envelope key and no channel key can be confused. */
     private const val CHANNEL_SALT = "lws-channel-v1"
@@ -118,14 +118,17 @@ object MoneroPqLwsChannel {
      * server's window enforces.
      */
     class Session(private val sessionKey: ByteArray) {
-        private var counter: Long = 0
+        internal var counter: Long = 0
 
         /** The messages sealed so far: the rekey cadence's counter. */
         val messages: Long get() = counter
 
-        /** Seals one request under the session key with the sequence bound in. */
+        /** Seals one request under the session key with the sequence bound in. The seal
+         *  refuses once the counter reaches REKEY_AFTER: the cadence is the caller's rekey,
+         *  the refusal is the channel's memory of it. */
         fun seal(plaintext: ByteArray, binding: ByteArray): ByteArray {
             if (!enabled) throw GeneralSecurityException(REFUSAL)
+            if (counter >= REKEY_AFTER) throw GeneralSecurityException("the session sealed its rekey cadence; rekey before the next message")
             val sequence = counter++
             val nonce = ByteArray(12)
             java.security.SecureRandom().nextBytes(nonce)

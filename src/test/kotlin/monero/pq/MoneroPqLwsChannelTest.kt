@@ -12,7 +12,7 @@ import org.junit.jupiter.api.Tag
 /**
  * The lws channel's own tests: the flag's refusal, the handshake's derivation agreeing on
  * both sides, the confirm label, the replay window's three answers, the rekey cadence's
- * counter, and the sequence binding. The channel is behind its flag; the tests raise it,
+ * counter and its refusal, and the sequence binding. The channel is behind its flag; the tests raise it,
  * run, and lower it again -- the honest way to test a feature that ships dark.
  */
 @Tag("unit")
@@ -107,6 +107,23 @@ class MoneroPqLwsChannelTest {
 
             // the rekey cadence's counter: two messages sealed, the third would follow
             assertEquals(2L, client.messages)
+        } finally {
+            MoneroPqLwsChannel.enabled = false
+        }
+    }
+
+    @Test
+    fun theSealRefusesPastTheRekeyCadence() {
+        MoneroPqLwsChannel.enabled = true
+        try {
+            val key = MoneroPqLwsChannel.deriveChannelSessionKey(ByteArray(32), ByteArray(32), binding)
+            val client = MoneroPqLwsChannel.Session(key)
+            client.counter = MoneroPqLwsChannel.REKEY_AFTER
+            assertFailsWith<GeneralSecurityException> {
+                client.seal(payload, binding)
+            }
+            // the refusal leaves the counter where it was: the next session starts honest
+            assertEquals(MoneroPqLwsChannel.REKEY_AFTER, client.messages)
         } finally {
             MoneroPqLwsChannel.enabled = false
         }
