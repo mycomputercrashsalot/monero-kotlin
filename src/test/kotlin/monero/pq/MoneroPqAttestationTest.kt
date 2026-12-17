@@ -6,7 +6,7 @@ import kotlin.test.assertFailsWith
 import org.junit.jupiter.api.Tag
 
 /**
- * The tests of the fourth registry entry: the SLH-DSA-SHA2-128s attestation, the hash-based
+ * The tests of the slh-dsa attestation pair: the SLH-DSA-SHA2-128s attestation, the hash-based
  * signature for the artifacts that outlive key rotations. The assumption is the hash function
  * alone, and every rejection answers the one uniform failure the registry promises.
  */

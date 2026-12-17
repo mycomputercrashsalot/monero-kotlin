@@ -77,7 +77,7 @@ class MoneroPqVectorTest {
 
 
     /**
-     * The fixed-seed corpus of the fourth registry entry: the portable proof is that the
+     * The fixed-seed corpus of the slh-dsa attestation pair: the portable proof is that the
      * signature verifies under the expected public key -- any implementation of
      * SLH-DSA-SHA2-128s answers this, no keygen replay required, which is what makes the
      * corpus cross-implementation. The keygen replay is the BouncyCastle-specific extra,
