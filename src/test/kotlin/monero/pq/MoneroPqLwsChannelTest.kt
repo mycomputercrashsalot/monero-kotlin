@@ -12,7 +12,8 @@ import org.junit.jupiter.api.Tag
 /**
  * The lws channel's own tests: the flag's refusal, the handshake's derivation agreeing on
  * both sides, the confirm label, the replay window's three answers, the rekey cadence's
- * counter and its refusal, and the sequence binding. The channel is behind its flag; the tests raise it,
+ * counter and its refusal, the sequence binding, the injection that cannot advance the
+ * floor, and the concurrent seals that take unique sequences. The channel is behind its flag; the tests raise it,
  * run, and lower it again -- the honest way to test a feature that ships dark.
  */
 @Tag("unit")
@@ -124,6 +125,60 @@ class MoneroPqLwsChannelTest {
             }
             // the refusal leaves the counter where it was: the next session starts honest
             assertEquals(MoneroPqLwsChannel.REKEY_AFTER, client.messages)
+        } finally {
+            MoneroPqLwsChannel.enabled = false
+        }
+    }
+
+    @Test
+    fun theInjectedSequenceCannotAdvanceTheFloor() {
+        MoneroPqLwsChannel.enabled = true
+        try {
+            val key = MoneroPqLwsChannel.deriveChannelSessionKey(ByteArray(32), ByteArray(32), binding)
+            val client = MoneroPqLwsChannel.Session(key)
+            val server = MoneroPqLwsChannel.Session(key)
+            val window = MoneroPqLwsChannel.ReplayWindow()
+
+            val first = client.seal(payload, binding)
+            assertContentEquals(payload, server.open(first, binding, window))
+
+            // the injection: garbage carrying sequences far above the honest traffic, none
+            // of it vouched by a tag
+            for (sequence in longArrayOf(50, 900, 100000)) {
+                val garbage = ByteArray(8 + 12 + 16)
+                for (i in 0 until 8) garbage[i] = (sequence ushr (56 - 8 * i)).toByte()
+                assertFailsWith<GeneralSecurityException> { server.open(garbage, binding, window) }
+            }
+
+            // the honest traffic still opens: the floor the injections reached for never moved
+            val second = client.seal("the second request".toByteArray(), binding)
+            assertContentEquals("the second request".toByteArray(), server.open(second, binding, window))
+        } finally {
+            MoneroPqLwsChannel.enabled = false
+        }
+    }
+
+    @Test
+    fun theConcurrentSealsTakeUniqueSequences() {
+        MoneroPqLwsChannel.enabled = true
+        try {
+            val key = MoneroPqLwsChannel.deriveChannelSessionKey(ByteArray(32), ByteArray(32), binding)
+            val client = MoneroPqLwsChannel.Session(key)
+            val sequences = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+            val threads = (1..4).map {
+                Thread {
+                    repeat(25) {
+                        val sealed = client.seal(payload, binding)
+                        var sequence = 0L
+                        for (i in 0 until 8) sequence = (sequence shl 8) or (sealed[i].toLong() and 0xff)
+                        sequences.add(sequence)
+                    }
+                }
+            }
+            threads.forEach { it.start() }
+            threads.forEach { it.join() }
+            assertEquals(100, sequences.size, "every seal takes its own sequence")
+            assertEquals(100L, client.messages)
         } finally {
             MoneroPqLwsChannel.enabled = false
         }

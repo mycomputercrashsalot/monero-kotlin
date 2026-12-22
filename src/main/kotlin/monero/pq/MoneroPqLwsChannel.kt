@@ -85,29 +85,44 @@ object MoneroPqLwsChannel {
         private var floor: Long = -1
         private val seen = mutableSetOf<Long>()
 
-        /** Accepts the sequence or refuses it, the window's own uniform answer: a sequence
-         *  above the floor advances it, a sequence inside the window is checked against the
-         *  record, a sequence below the window is a replay. The floor never slides back. */
-        fun accept(sequence: Long): Boolean {
+        /** The tentative verdict, no state moved: a sequence above the floor would advance
+         *  it, a sequence inside the window is checked against the record, a sequence below
+         *  the window is a replay. The open path asks this before it trusts the tag, so an
+         *  injected sequence cannot advance the floor on its own. */
+        @Synchronized
+        fun check(sequence: Long): Boolean {
             if (sequence < 0) return false
+            if (floor == -1L) return true
+            if (sequence > floor) return true
+            if (sequence > floor - WINDOW) return sequence != floor && sequence !in seen
+            return false
+        }
+
+        /** Commits the sequence the authenticated tag vouched for: the floor advances, the
+         *  record holds what the window has seen. The floor never slides back. */
+        @Synchronized
+        fun commit(sequence: Long) {
+            if (sequence < 0) return
             if (floor == -1L) {
                 floor = sequence
-                return true
+                return
             }
             if (sequence > floor) {
                 seen.add(floor)  // the old floor is now a below-the-floor replay target
                 floor = sequence
                 // the window slides: everything below the new window's floor is forgotten
                 seen.removeAll(seen.filter { it <= floor - WINDOW }.toSet())
-                return true
+                return
             }
-            if (sequence > floor - WINDOW) {
-                // the floor itself was accepted: its replay is a replay, the set holds it
-                if (sequence == floor || sequence in seen) return false
-                seen.add(sequence)
-                return true
-            }
-            return false
+            if (sequence > floor - WINDOW) seen.add(sequence)
+        }
+
+        /** Checks and commits in one step, the standalone answer. */
+        @Synchronized
+        fun accept(sequence: Long): Boolean {
+            if (!check(sequence)) return false
+            commit(sequence)
+            return true
         }
     }
 
@@ -118,7 +133,7 @@ object MoneroPqLwsChannel {
      * server's window enforces.
      */
     class Session(private val sessionKey: ByteArray) {
-        internal var counter: Long = 0
+        @Volatile internal var counter: Long = 0
 
         /** The messages sealed so far: the rekey cadence's counter. */
         val messages: Long get() = counter
@@ -126,6 +141,7 @@ object MoneroPqLwsChannel {
         /** Seals one request under the session key with the sequence bound in. The seal
          *  refuses once the counter reaches REKEY_AFTER: the cadence is the caller's rekey,
          *  the refusal is the channel's memory of it. */
+        @Synchronized
         fun seal(plaintext: ByteArray, binding: ByteArray): ByteArray {
             if (!enabled) throw GeneralSecurityException(REFUSAL)
             if (counter >= REKEY_AFTER) throw GeneralSecurityException("the session sealed its rekey cadence; rekey before the next message")
@@ -160,14 +176,19 @@ object MoneroPqLwsChannel {
             if (message.size < 8 + 12 + 16) throw GeneralSecurityException(REFUSAL)
             var sequence = 0L
             for (i in 0 until 8) sequence = (sequence shl 8) or (message[i].toLong() and 0xff)
-            if (!window.accept(sequence)) throw GeneralSecurityException(REFUSAL)
+            // the tentative check refuses the recorded replays without moving the window;
+            // the state commits only after the tag vouches for the message, so injection
+            // cannot advance the floor past honest traffic
+            if (!window.check(sequence)) throw GeneralSecurityException(REFUSAL)
             val nonce = message.copyOfRange(8, 8 + 12)
             val sealed = message.copyOfRange(8 + 12, message.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
             cipher.updateAAD(binding)
             cipher.updateAAD(message.copyOfRange(0, 8))
-            return cipher.doFinal(sealed)
+            val plaintext = cipher.doFinal(sealed)
+            window.commit(sequence)
+            return plaintext
         }
     }
 
