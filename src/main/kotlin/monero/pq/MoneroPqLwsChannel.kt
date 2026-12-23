@@ -127,12 +127,15 @@ object MoneroPqLwsChannel {
     }
 
     /**
-     * One side of the channel's session: the session key, the sequence counter, and the
-     * seal and open that bind the sequence into the associated data -- GCM catches
-     * modification, never repetition, so the sequence binding is the replay defense the
-     * server's window enforces.
+     * One side of the channel's session: the session key, the epoch, the sequence counter,
+     * and the seal and open that bind the epoch and the sequence into the associated data --
+     * GCM catches modification, never repetition, so the sequence binding is the replay
+     * defense the server's window enforces. The epoch is the channel's handshake count, both
+     * sides counting the handshakes, so a rekey starts the next epoch: a fresh session, a
+     * fresh window, and the sequence from zero. The window belongs to one epoch -- a floor
+     * held across epochs would refuse every post-rekey message.
      */
-    class Session(private val sessionKey: ByteArray) {
+    class Session(private val sessionKey: ByteArray, internal val epoch: Long = 0) {
         @Volatile internal var counter: Long = 0
 
         /** The messages sealed so far: the rekey cadence's counter. */
@@ -151,6 +154,11 @@ object MoneroPqLwsChannel {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
             cipher.updateAAD(binding)
+            // the epoch rides in the associated data before the sequence: both sides count the
+            // channel's handshakes, so no message crosses epochs even if a key ever repeated
+            cipher.updateAAD(byteArrayOf(
+                (epoch ushr 56).toByte(), (epoch ushr 48).toByte(), (epoch ushr 40).toByte(), (epoch ushr 32).toByte(),
+                (epoch ushr 24).toByte(), (epoch ushr 16).toByte(), (epoch ushr 8).toByte(), epoch.toByte()))
             cipher.updateAAD(byteArrayOf(
                 (sequence ushr 56).toByte(), (sequence ushr 48).toByte(), (sequence ushr 40).toByte(), (sequence ushr 32).toByte(),
                 (sequence ushr 24).toByte(), (sequence ushr 16).toByte(), (sequence ushr 8).toByte(), sequence.toByte()))
@@ -185,6 +193,9 @@ object MoneroPqLwsChannel {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
             cipher.updateAAD(binding)
+            cipher.updateAAD(byteArrayOf(
+                (epoch ushr 56).toByte(), (epoch ushr 48).toByte(), (epoch ushr 40).toByte(), (epoch ushr 32).toByte(),
+                (epoch ushr 24).toByte(), (epoch ushr 16).toByte(), (epoch ushr 8).toByte(), epoch.toByte()))
             cipher.updateAAD(message.copyOfRange(0, 8))
             val plaintext = cipher.doFinal(sealed)
             window.commit(sequence)
@@ -193,11 +204,12 @@ object MoneroPqLwsChannel {
     }
 
     /**
-     * The handshake's derivation, both sides running the same shape: the X25519 shared
-     * secret and the ML-KEM-768 shared secret poured into the HKDF under the channel's own
-     * salt, the binding as the info. The ephemerals are the caller's -- the client sends
-     * its publics, the server answers its halves and its ciphertext, both sides reach this
-     * function with the two secrets.
+     * The handshake's derivation, both sides running the same shape: the ML-KEM-768 shared
+     * secret and the X25519 shared secret poured into the HKDF in the registry's order --
+     * the post-quantum first, the classical second, as every envelope entry pours them --
+     * under the channel's own salt, the binding as the info. The ephemerals are the
+     * caller's -- the client sends its publics, the server answers its halves and its
+     * ciphertext, both sides reach this function with the two secrets.
      */
     fun deriveChannelSessionKey(classicalSecret: ByteArray, pqSecret: ByteArray, binding: ByteArray): ByteArray {
         if (!enabled) throw GeneralSecurityException(REFUSAL)
@@ -205,7 +217,8 @@ object MoneroPqLwsChannel {
         // extract-then-expand shape the spec names -- under the channel's own salt. the
         // self-review's finding: an earlier draft held a homebrew construction here, and
         // the spec's promise is the real KDF, not an approximation of it
-        val ikm = classicalSecret + pqSecret
+        // the registry's order in every entry: the post-quantum secret first, the classical second
+        val ikm = pqSecret + classicalSecret
         try {
             val generator = org.bouncycastle.crypto.generators.HKDFBytesGenerator(org.bouncycastle.crypto.digests.SHA256Digest())
             generator.init(org.bouncycastle.crypto.params.HKDFParameters(

@@ -13,7 +13,8 @@ import org.junit.jupiter.api.Tag
  * The lws channel's own tests: the flag's refusal, the handshake's derivation agreeing on
  * both sides, the confirm label, the replay window's three answers, the rekey cadence's
  * counter and its refusal, the sequence binding, the injection that cannot advance the
- * floor, and the concurrent seals that take unique sequences. The channel is behind its flag; the tests raise it,
+ * floor, the concurrent seals that take unique sequences, the registry's order of the poured
+ * secrets, the epoch that separates the sessions, and the rekey that restarts the sequence. The channel is behind its flag; the tests raise it,
  * run, and lower it again -- the honest way to test a feature that ships dark.
  */
 @Tag("unit")
@@ -153,6 +154,66 @@ class MoneroPqLwsChannelTest {
             // the honest traffic still opens: the floor the injections reached for never moved
             val second = client.seal("the second request".toByteArray(), binding)
             assertContentEquals("the second request".toByteArray(), server.open(second, binding, window))
+        } finally {
+            MoneroPqLwsChannel.enabled = false
+        }
+    }
+
+    @Test
+    fun theChannelPoursTheSecretsInTheRegistryOrder() {
+        MoneroPqLwsChannel.enabled = true
+        try {
+            val classical = ByteArray(32) { it.toByte() }
+            val pq = ByteArray(32) { (it + 100).toByte() }
+            val key = MoneroPqLwsChannel.deriveChannelSessionKey(classical, pq, binding)
+            // the reference: the registry's order in every entry, the post-quantum secret first
+            // and the classical second, under the channel's own salt
+            val reference = org.bouncycastle.crypto.generators.HKDFBytesGenerator(org.bouncycastle.crypto.digests.SHA256Digest())
+            reference.init(org.bouncycastle.crypto.params.HKDFParameters(
+                pq + classical, "lws-channel-v1".toByteArray(Charsets.US_ASCII), binding))
+            val expected = ByteArray(32)
+            reference.generateBytes(expected, 0, 32)
+            assertContentEquals(expected, key, "the channel pours the secrets in the registry's order")
+        } finally {
+            MoneroPqLwsChannel.enabled = false
+        }
+    }
+
+    @Test
+    fun theEpochSeparatesTheSessions() {
+        MoneroPqLwsChannel.enabled = true
+        try {
+            val key = MoneroPqLwsChannel.deriveChannelSessionKey(ByteArray(32), ByteArray(32), binding)
+            val first = MoneroPqLwsChannel.Session(key, 0)
+            val second = MoneroPqLwsChannel.Session(key, 1)  // the same key, the next epoch
+            val sealed = first.seal(payload, binding)
+            assertContentEquals(payload, first.open(sealed, binding, MoneroPqLwsChannel.ReplayWindow()))
+            assertFailsWith<GeneralSecurityException> { second.open(sealed, binding, MoneroPqLwsChannel.ReplayWindow()) }
+        } finally {
+            MoneroPqLwsChannel.enabled = false
+        }
+    }
+
+    @Test
+    fun theRekeyRestartsTheSequenceOnAFreshWindow() {
+        MoneroPqLwsChannel.enabled = true
+        try {
+            val key = MoneroPqLwsChannel.deriveChannelSessionKey(ByteArray(32), ByteArray(32), binding)
+            val client = MoneroPqLwsChannel.Session(key)
+            val server = MoneroPqLwsChannel.Session(key)
+            val window = MoneroPqLwsChannel.ReplayWindow()
+            val first = client.seal(payload, binding)
+            assertContentEquals(payload, server.open(first, binding, window))
+
+            // the cadence refuses the next seal: the rekey is the caller's fresh handshake
+            client.counter = MoneroPqLwsChannel.REKEY_AFTER
+            assertFailsWith<GeneralSecurityException> { client.seal(payload, binding) }
+
+            // the next handshake starts the next epoch: a fresh session, a fresh window, the sequence from zero
+            val nextClient = MoneroPqLwsChannel.Session(key, 1)
+            val nextServer = MoneroPqLwsChannel.Session(key, 1)
+            val reopened = nextClient.seal(payload, binding)
+            assertContentEquals(payload, nextServer.open(reopened, binding, MoneroPqLwsChannel.ReplayWindow()))
         } finally {
             MoneroPqLwsChannel.enabled = false
         }
