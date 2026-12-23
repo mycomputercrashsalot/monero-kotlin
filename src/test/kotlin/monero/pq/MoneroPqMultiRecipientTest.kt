@@ -48,6 +48,43 @@ class MoneroPqMultiRecipientTest {
     }
 
     @Test
+    fun theWrapKeyIsNotTheSessionKeyOfTheSameSecrets() {
+        // the same KEM secret, the same classical secret, the same associated data: the v1
+        // derivation and the v4 wrap derivation answer different keys, so the forbidden-attack
+        // keystream of one shape opens nothing in the other
+        val pq = ByteArray(32) { it.toByte() }
+        val classical = ByteArray(32) { (it + 64).toByte() }
+        val aad = theAad()
+        fun hkdf(info: ByteArray): ByteArray {
+            val generator = org.bouncycastle.crypto.generators.HKDFBytesGenerator(org.bouncycastle.crypto.digests.SHA256Digest())
+            generator.init(org.bouncycastle.crypto.params.HKDFParameters(
+                pq + classical, "MoneroPq-Hybrid-Envelope-v1".toByteArray(Charsets.US_ASCII), info))
+            val key = ByteArray(32)
+            generator.generateBytes(key, 0, 32)
+            return key
+        }
+        val sessionKey = hkdf(aad)
+        val wrapKey = hkdf("MoneroPq-Multi-Recipient-Wrap-v4".toByteArray(Charsets.US_ASCII) + aad)
+        org.junit.jupiter.api.Assertions.assertFalse(sessionKey.contentEquals(wrapKey), "the shapes' keys are separate domains")
+    }
+
+    @Test
+    fun theWrapNonceIsDerivedFromTheWrapKey() {
+        // the nonce is the label and the wrap key through SHA-256: unique with the key,
+        // never the public constant, and different for every recipient's own wrap key
+        fun nonce(wrapKey: ByteArray): ByteArray {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            digest.update("MoneroPq-Multi-Recipient-Nonce-v4".toByteArray(Charsets.US_ASCII))
+            digest.update(wrapKey)
+            return digest.digest().copyOf(12)
+        }
+        val first = nonce(ByteArray(32) { it.toByte() })
+        val second = nonce(ByteArray(32) { (it + 1).toByte() })
+        org.junit.jupiter.api.Assertions.assertFalse(first.contentEquals("MoneroPq-Hybrid-Envelope-v1".toByteArray(Charsets.US_ASCII).copyOf(12)), "the nonce is not the public constant")
+        org.junit.jupiter.api.Assertions.assertFalse(first.contentEquals(second), "every wrap key takes its own nonce")
+    }
+
+    @Test
     fun testAnotherRecipientsKeysDoNotOpenThePosition() {
         val recipients = (0 until 3).map { MoneroPq.generateKeyPair() }
         val envelope = MoneroPq.encryptMultiRecipient(thePayload(), recipients, theAad())

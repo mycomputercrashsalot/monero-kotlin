@@ -1096,6 +1096,13 @@ object MoneroPq {
     /** The length in bytes of the payload session key each recipient's wrap carries. */
     private const val MULTI_RECIPIENT_PAYLOAD_KEY_LENGTH: Int = 32
 
+    /** The v4 wrap's derivation tag: the shape rides in the info ahead of the caller's
+     *  associated data, so the wrap key is never the v1 session key of the same secrets. */
+    private const val MULTI_RECIPIENT_DERIVATION_TAG = "MoneroPq-Multi-Recipient-Wrap-v4"
+
+    /** The label of the wrap nonce's derivation from the wrap key. */
+    private const val MULTI_RECIPIENT_NONCE_LABEL = "MoneroPq-Multi-Recipient-Nonce-v4"
+
     /**
      * Seals the plaintext to every recipient in the list: the payload is encrypted once under
      * one session key, and each recipient holds an independent wrap of that key under their
@@ -1136,13 +1143,13 @@ object MoneroPq {
                 agreement.init(ephemeralPair.private)
                 agreement.doPhase(recipient.x25519Public, true)
                 val classicalSecret = agreement.generateSecret()
-                val wrapKey = deriveSessionKey(encapsulation.secret, classicalSecret, aad)
+                val wrapKey = deriveWrapKey(encapsulation.secret, classicalSecret, aad)
                 val x25519PublicBytes = ephemeralPair.public.encoded
                 // the wrap's associated data binds the recipient count, the caller's
                 // binding, and this recipient's position, so a wrap spliced between
                 // envelopes does not open and the list's order cannot be rearranged
                 val wrapAad = buildMultiRecipientAad(recipients.size, aad, position)
-                val wrapNonce = multiRecipientWrapNonce()
+                val wrapNonce = multiRecipientWrapNonce(wrapKey)
                 val wrapCipher = Cipher.getInstance("AES/GCM/NoPadding")
                 wrapCipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(wrapKey, "AES"), GCMParameterSpec(128, wrapNonce))
                 wrapCipher.updateAAD(wrapAad)
@@ -1234,11 +1241,11 @@ object MoneroPq {
             agreement.init(recipient.x25519Private)
             agreement.doPhase(ephemeralPublic, true)
             classicalSecret = agreement.generateSecret()
-            wrapKey = deriveSessionKey(pqSecret!!, classicalSecret!!, aad)
+            wrapKey = deriveWrapKey(pqSecret!!, classicalSecret!!, aad)
             val wrapAad = buildMultiRecipientAad(count, aad, position)
             val wrapCipher = Cipher.getInstance("AES/GCM/NoPadding")
             wrapCipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(wrapKey, "AES"),
-                GCMParameterSpec(128, multiRecipientWrapNonce()))
+                GCMParameterSpec(128, multiRecipientWrapNonce(wrapKey)))
             wrapCipher.updateAAD(wrapAad)
             payloadKey = wrapCipher.doFinal(wrapped)
 
@@ -1296,14 +1303,22 @@ object MoneroPq {
         return out.toByteArray()
     }
 
-    /** The wrap nonce: a fixed twelve bytes, safe because each wrap key is unique per
-     * recipient per envelope -- a fresh KEM secret every seal -- so the nonce's uniqueness
-     * holds by construction, not by counting. */
-    private fun multiRecipientWrapNonce(): ByteArray {
-        val nonce = ByteArray(NONCE_LENGTH)
-        val salt = DERIVATION_SALT.toByteArray(Charsets.US_ASCII)
-        System.arraycopy(salt, 0, nonce, 0, NONCE_LENGTH)
-        return nonce
+    /** The wrap key: the same HKDF as the session key, the shape's tag ahead of the caller's
+     * associated data in the info, so no context confusion survives between the shapes --
+     * the forbidden-attack keystream of a v1 envelope opens no wrap, and a wrap's opens no
+     * v1 envelope. */
+    private fun deriveWrapKey(pqSecret: ByteArray, classicalSecret: ByteArray, aad: ByteArray): ByteArray {
+        return deriveSessionKey(pqSecret, classicalSecret,
+            MULTI_RECIPIENT_DERIVATION_TAG.toByteArray(Charsets.US_ASCII) + aad)
+    }
+
+    /** The wrap nonce: derived from the wrap key itself, unique with the key without RNG
+     * and without wire bytes, and never the public constant an attacker could aim at. */
+    private fun multiRecipientWrapNonce(wrapKey: ByteArray): ByteArray {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        digest.update(MULTI_RECIPIENT_NONCE_LABEL.toByteArray(Charsets.US_ASCII))
+        digest.update(wrapKey)
+        return digest.digest().copyOf(NONCE_LENGTH)
     }
 
     /** Reads one length-prefixed field at the offset, answering the bytes and the offset past
