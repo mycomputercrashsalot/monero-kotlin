@@ -227,13 +227,20 @@ object MoneroPqWalletFile {
      * seal, the sender named), the envelope attested under the signature pair -- the format
      * `0x05 || the envelope || the attestation over the envelope`, the two variable fields
      * length-prefixed the way every field in this family is. The envelope hides the seed;
-     * the attestation names the holder and the moment. The caller decides whether the
+     * the attestation names the holder and the moment, and its transcript covers the format
+     * byte and the envelope's length with the envelope, so a seed backup's attestation
+     * covers exactly the file it seals. The caller decides whether the
      * attestation's public key is the one they meant.
      */
     fun sealSeedBackup(seed: ByteArray, owner: MoneroPq.MoneroPqKeyPair, sender: MoneroPq.MoneroPqSigningKeyPair, attestationKey: MoneroPq.MoneroPqAttestationKeyPair): ByteArray {
         require(seed.size == SEED_LENGTH) { "the seed is the thirty-two bytes the format names" }
         val envelope = MoneroPq.sealAuthenticated(seed, owner, sender)
-        val signature = MoneroPq.signAttestation(envelope, attestationKey)
+        // the attestation's transcript carries the format byte and the envelope's own length
+        // with it, so no attestation of a seed backup covers another shape's file
+        val transcript = java.io.ByteArrayOutputStream()
+        transcript.write(SEED_BACKUP_VERSION)
+        writeField(transcript, envelope)
+        val signature = MoneroPq.signAttestation(transcript.toByteArray(), attestationKey)
         val out = java.io.ByteArrayOutputStream()
         out.write(SEED_BACKUP_VERSION)
         writeField(out, envelope)
@@ -254,7 +261,10 @@ object MoneroPqWalletFile {
         val signature = readField(file, envelope.first) ?: return null
         if (signature.first != file.size) return null
         return try {
-            MoneroPq.verifyAttestation(envelope.second, signature.second, attestationPublic)
+            val transcript = java.io.ByteArrayOutputStream()
+            transcript.write(SEED_BACKUP_VERSION)
+            writeField(transcript, envelope.second)
+            MoneroPq.verifyAttestation(transcript.toByteArray(), signature.second, attestationPublic)
             MoneroPq.openAuthenticated(envelope.second, owner, sender)
         } catch (expected: Exception) {
             null

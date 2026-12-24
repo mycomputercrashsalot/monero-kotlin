@@ -46,7 +46,10 @@ object MoneroPqLwsChannel {
     /**
      * The channel's binding, derived never traveled: both sides hash the view key and the
      * server's name into the associated data at the handshake, so the binding never crosses
-     * the wire as a separable field.
+     * the wire as a separable field. The hash is of the wallet's private view key -- the
+     * light-wallet model hands the server the view key at registration, so the pair derives
+     * the binding and no one else can; it is the channel's authentication anchor, and a
+     * hash of the public view key would bind the session to nothing the wallet holds.
      */
     fun channelBinding(viewKeyHash: ByteArray, serverName: ByteArray): ByteArray {
         val out = java.io.ByteArrayOutputStream()

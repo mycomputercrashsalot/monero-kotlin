@@ -348,6 +348,34 @@ class MoneroPqWalletFileTest {
     /** the backup's rejections: a tampered envelope fails the attestation, a tampered
      *  attestation fails the same way -- the uniform rejection the format promises */
     @Test
+    fun theSeedBackupAttestationCoversTheFormatByte() {
+        val seed = ByteArray(32) { (it * 7).toByte() }
+        val owner = MoneroPq.generateKeyPair()
+        val sender = MoneroPq.generateSigningKeyPair()
+        val attestationKey = MoneroPq.generateAttestationKeyPair()
+        val backup = MoneroPqWalletFile.sealSeedBackup(seed, owner, sender, attestationKey)
+        kotlin.test.assertContentEquals(seed, MoneroPqWalletFile.openSeedBackup(backup, owner, sender, attestationKey.slhdsaPublic))
+
+        // the file's own fields: the envelope and the signature
+        fun field(file: ByteArray, offset: Int): Pair<Int, ByteArray> {
+            var length = 0
+            for (i in offset until offset + 4) length = (length shl 8) or (file[i].toInt() and 0xff)
+            return offset + 4 + length to file.copyOfRange(offset + 4, offset + 4 + length)
+        }
+        val (envelopeEnd, envelope) = field(backup, 1)
+        val (signatureEnd, _) = field(backup, envelopeEnd)
+        org.junit.jupiter.api.Assertions.assertEquals(backup.size, signatureEnd, "the file is the two fields")
+
+        // the old transcript, the attestation over the bare envelope with the format byte and
+        // the length outside the coverage: it does not open, the coverage is the whole header
+        val oldSignature = MoneroPq.signAttestation(envelope, attestationKey)
+        val rebuilt = backup.copyOf()
+        System.arraycopy(oldSignature, 0, rebuilt, envelopeEnd + 4, oldSignature.size)
+        kotlin.test.assertNull(MoneroPqWalletFile.openSeedBackup(rebuilt, owner, sender, attestationKey.slhdsaPublic),
+            "the attestation over the bare envelope does not open")
+    }
+
+    @Test
     fun theSeedBackupRefusesTheTampered() {
         val seed = ByteArray(MoneroPqWalletFile.SEED_LENGTH) { (it * 5).toByte() }
         val owner = MoneroPq.generateKeyPair()
