@@ -113,8 +113,10 @@ object MoneroPq {
     fun encrypt(plaintext: ByteArray, recipient: MoneroPqSenderKey, aad: ByteArray = ByteArray(0)): ByteArray =
         encryptTo(plaintext, recipient.x25519Public, recipient.mlkem768Public, aad)
 
-    /** The core seal: the public halves alone, which is everything the seal ever reads. */
-    private fun encryptTo(plaintext: ByteArray, x25519Public: PublicKey, mlkem768Public: MLKEMPublicKeyParameters, aad: ByteArray): ByteArray {
+    /** The core seal: the public halves alone, which is everything the seal ever reads. The
+     *  derivation context separates the shapes that build on this core: the first entry seals
+     *  with none, the authenticated shape's inner with its own. */
+    private fun encryptTo(plaintext: ByteArray, x25519Public: PublicKey, mlkem768Public: MLKEMPublicKeyParameters, aad: ByteArray, derivationContext: ByteArray? = null): ByteArray {
         val encapsulation = MLKEMGenerator(randomness).generateEncapsulated(mlkem768Public)
         val pqSecret = encapsulation.secret
 
@@ -126,7 +128,7 @@ object MoneroPq {
         agreement.doPhase(x25519Public, true)
         val classicalSecret = agreement.generateSecret()
 
-        val sessionKey = deriveSessionKey(pqSecret, classicalSecret, aad)
+        val sessionKey = deriveSessionKey(pqSecret, classicalSecret, contextInfo(derivationContext, aad))
 
         val nonce = ByteArray(NONCE_LENGTH)
         randomness.nextBytes(nonce)
@@ -211,7 +213,7 @@ object MoneroPq {
         }
     }
 
-    private fun decryptUniform(envelope: ByteArray, recipient: MoneroPqKeyPair, aad: ByteArray): ByteArray {
+    private fun decryptUniform(envelope: ByteArray, recipient: MoneroPqKeyPair, aad: ByteArray, derivationContext: ByteArray? = null): ByteArray {
         val input = java.io.ByteArrayInputStream(envelope)
         if (input.read() != VERSION) failUniform()
 
@@ -238,7 +240,7 @@ object MoneroPq {
         // the same derivation, the same seal: the wipes answer the failure too, not only the
         // return, since the tag that a crafted envelope breaks is the common path of an attack
         try {
-            val sessionKey = deriveSessionKey(pqSecret, classicalSecret, aad)
+            val sessionKey = deriveSessionKey(pqSecret, classicalSecret, contextInfo(derivationContext, aad))
             try {
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(sessionKey, "AES"), GCMParameterSpec(128, nonce))
@@ -321,6 +323,15 @@ object MoneroPq {
     /** The version byte of the authenticated envelope, the second registry entry. */
     private const val AUTHENTICATED_VERSION: Int = 0x02
 
+    /** The derivation context of the authenticated shape's inner envelope: the inner is never
+     *  a valid standalone envelope of the first entry, so a wrapper stripped off cannot
+     *  downgrade the reader to a v1 open with the sender's authentication silently gone. */
+    private val AUTHENTICATED_INNER_CONTEXT = "MoneroPq-Authenticated-Inner".toByteArray(Charsets.US_ASCII)
+
+    /** The derivation's info with the context ahead of the caller's associated data. */
+    private fun contextInfo(context: ByteArray?, aad: ByteArray): ByteArray =
+        if (context == null) aad else context + aad
+
     /** The length in bytes of the Ed25519 public key that the second entry carries, the X.509
      * encoding of the raw thirty-two, which the format holds the way it holds the X25519 half. */
     private const val ED25519_PUBLIC_LENGTH: Int = 44
@@ -365,7 +376,7 @@ object MoneroPq {
         sender: MoneroPqSigningKeyPair,
         aad: ByteArray = ByteArray(0),
     ): ByteArray {
-        val inner = encrypt(payload, recipient, aad)
+        val inner = encryptTo(payload, recipient.x25519Public, recipient.mlkem768Public, aad, AUTHENTICATED_INNER_CONTEXT)
         val transcript = buildTranscript(sender.ed25519Public, sender.mldsa65Public, inner)
         val edSignature = java.security.Signature.getInstance("Ed25519").run {
             initSign(java.security.KeyFactory.getInstance("Ed25519").generatePrivate(java.security.spec.PKCS8EncodedKeySpec(sender.ed25519Private)))
@@ -446,7 +457,7 @@ object MoneroPq {
             false
         }
         if (!mldsaVerified) failUniform()
-        return decrypt(inner, recipient, aad)
+        return decryptUniform(inner, recipient, aad, AUTHENTICATED_INNER_CONTEXT)
     }
 
     /** writes a field with its four-byte big-endian length prefix */

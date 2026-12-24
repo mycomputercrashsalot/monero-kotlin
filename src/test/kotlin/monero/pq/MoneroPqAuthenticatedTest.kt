@@ -224,4 +224,27 @@ class MoneroPqAuthenticatedTest {
         val envelope = MoneroPq.sealAuthenticated(ByteArray(8), recipient, sender)
         assertFailsWith<java.security.GeneralSecurityException> { MoneroPq.openAuthenticated(envelope, other, sender) }
     }
+
+    @Test
+    fun theStrippedWrapperDoesNotDowngradeToAV1Open() {
+        val recipient = MoneroPq.generateKeyPair()
+        val sender = MoneroPq.generateSigningKeyPair()
+        val aad = "the downgrade binding".toByteArray(Charsets.US_ASCII)
+        val sealed = MoneroPq.sealAuthenticated("the wrapped payload".toByteArray(Charsets.US_ASCII), recipient, sender, aad)
+        org.junit.jupiter.api.Assertions.assertArrayEquals("the wrapped payload".toByteArray(Charsets.US_ASCII),
+            MoneroPq.openAuthenticated(sealed, recipient, sender, aad))
+
+        // the attacker's move: strip the wrapper, hand over the inner field alone -- the inner
+        // is not a valid standalone envelope of the first entry, the v1 reader refuses it
+        val input = java.io.ByteArrayInputStream(sealed)
+        input.read()  // the version
+        fun skip(): ByteArray { var length = 0; repeat(4) { length = (length shl 8) or input.read() }; return ByteArray(length).also { input.read(it) } }
+        skip(); skip(); skip(); skip()  // the sender's publics and the two signatures
+        var innerLength = 0
+        repeat(4) { innerLength = (innerLength shl 8) or input.read() }
+        val inner = ByteArray(innerLength).also { input.read(it) }
+        assertFailsWith<java.security.GeneralSecurityException>("the envelope did not open") {
+            MoneroPq.decrypt(inner, recipient, aad)
+        }
+    }
 }
